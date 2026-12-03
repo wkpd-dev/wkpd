@@ -236,7 +236,7 @@ mod tests {
 ///
 /// The files are fetched several at a time, because one connection to
 /// Wikimedia is not enough to make any progress worth the name. Each file is
-/// checked against the size the server said it had, and a file that arrives
+/// checked against the length the server promised, and a file that arrives
 /// short is fetched again.
 pub fn fetch(dump: &Dump, out: &Path, parallel: usize) -> Result<()> {
     std::fs::create_dir_all(out)?;
@@ -269,40 +269,74 @@ pub fn fetch(dump: &Dump, out: &Path, parallel: usize) -> Result<()> {
     Ok(())
 }
 
+/// An agent that waits for a slow file rather than giving up on it.
+///
+/// The default read timeout is thirty seconds, which a six-hundred-megabyte
+/// file over a busy link can outlast.
+fn agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_per_read(Some(std::time::Duration::from_secs(180)))
+        .timeout_connect(Some(std::time::Duration::from_secs(30)))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
 /// Fetch one file, retrying a few times.
 fn fetch_one(file: &DumpFile, target: &Path) -> Result<()> {
     use std::io::Write;
 
-    for attempt in 1..=5 {
-        let response = ureq::get(&file.url)
-            .call()
-            .with_context(|| format!("fetching {}", file.url))?;
-
-        let mut body = response.into_body();
-        // The server says exactly how long the file is; the size in the
-        // listing is rounded, so it is only a fallback.
-        let exact = body.content_length();
-        let mut reader = body.as_reader();
-        let mut file_on_disk = std::fs::File::create(target)
-            .with_context(|| format!("creating {}", target.display()))?;
-        let written = std::io::copy(&mut reader, &mut file_on_disk)?;
-        file_on_disk.flush()?;
-
-        if let Some(exact) = exact {
-            if exact == written {
-                return Ok(());
+    let mut last = String::new();
+    for attempt in 1..=6 {
+        match try_fetch(file, target) {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                last = error.to_string();
+                eprintln!("{}: {last}", file.name);
+                std::thread::sleep(std::time::Duration::from_secs(10 * attempt));
             }
-        } else if file.size == 0 || (written as f64 - file.size as f64).abs() <= file.size as f64 * 0.01
-        {
-            return Ok(());
-        }
-        if attempt < 5 {
-            eprintln!(
-                "{}: got {written} of {} bytes, trying again",
-                file.name, file.size
-            );
-            std::thread::sleep(std::time::Duration::from_secs(5 * attempt));
         }
     }
-    bail!("{} never arrived whole", file.name)
+    bail!("{last}")
+}
+
+/// One attempt at a file.
+fn try_fetch(file: &DumpFile, target: &Path) -> Result<String> {
+    use std::io::Write;
+
+    let response = agent()
+        .get(&file.url)
+        .call()
+        .map_err(|error| anyhow::anyhow!("{}", describe(error)))?;
+
+    let mut body = response.into_body();
+    // The server says exactly how long the file is; the size in the listing is
+    // rounded, so it is only a fallback.
+    let exact = body.content_length();
+    let mut reader = body.as_reader();
+    let mut file_on_disk = std::fs::File::create(target)
+        .with_context(|| format!("creating {}", target.display()))?;
+    let written = std::io::copy(&mut reader, &mut file_on_disk)?;
+    file_on_disk.flush()?;
+
+    if let Some(exact) = exact {
+        if exact == written {
+            return Ok(format!("{written} bytes"));
+        }
+        return Err(anyhow::anyhow!("got {written} of {exact} bytes"));
+    }
+    if file.size == 0 || (written as f64 - file.size as f64).abs() <= file.size as f64 * 0.01 {
+        return Ok(format!("{written} bytes"));
+    }
+    Err(anyhow::anyhow!(
+        "got {written} bytes, expected about {}",
+        file.size
+    ))
+}
+
+/// What the server said, in words.
+fn describe(error: ureq::Error) -> String {
+    match &error {
+        ureq::Error::StatusCode(code) => format!("the server said {code}"),
+        other => other.to_string(),
+    }
 }
