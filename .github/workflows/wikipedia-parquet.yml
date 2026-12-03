@@ -89,17 +89,30 @@ jobs:
       - name: The pages
         # The verification is not optional: it is what turns "the converter
         # ran" into "the converter ran correctly".
+        #
+        # The split files are read in parallel — they are independent
+        # documents — and the cache they become is what the shards are built
+        # from. Doing it this way rather than in one pass is the difference
+        # between four cores doing the work and one.
         run: |
           set -euo pipefail
-          ./target/release/wkpd convert dumps/*.bz2 \
+          ./target/release/wkpd parse --out cache --verify dumps/*.bz2
+
+      - name: The shards
+        run: |
+          set -euo pipefail
+          ./target/release/wkpd build \
+            --cache cache \
             --out out \
-            --verify \
             --shard-pages 200000 \
             --row-group-rows 1000 \
             --compression zstd \
             --compression-level "${{ inputs.compression_level || '9' }}" \
             --source "$(jq -r .source dump.json)" \
             --dump-date "$(jq -r .date dump.json)"
+          # The dump and the cache are both large and neither is wanted
+          # afterwards.
+          rm -rf dumps cache
 
       - name: The card
         run: ./target/release/wkpd card --out out --lang "${{ matrix.lang }}"
@@ -120,7 +133,28 @@ jobs:
 
           repo = f"{os.environ['HF_OWNER']}/{os.environ['HF_REPO']}"
           api = HfApi()
-          remote = set(api.list_repo_files(repo, repo_type="dataset"))
+          try:
+              remote = set(api.list_repo_files(repo, repo_type="dataset"))
+          except Exception as exc:
+              owner = os.environ["HF_OWNER"]
+              print(
+                  f"""
+              The Hub would not talk to us about {repo}.
+
+              That is almost always one of two things:
+
+                * the dataset repository does not exist yet. Create it at
+                  https://huggingface.co/new-dataset, under the account {owner},
+                  and make it public.
+                * the Trusted Publisher is not set on it. Open
+                  https://huggingface.co/{owner}/{os.environ['HF_REPO']}/settings
+                  and add one: provider GitHub Actions, repository wkpd-dev/wkpd,
+                  branch main, workflow wikipedia-parquet.yml.
+
+              The error was: {exc}
+              """
+              )
+              raise SystemExit(1)
           local = {
               str(path.relative_to("out"))
               for path in Path("out").rglob("*")
