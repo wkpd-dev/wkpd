@@ -130,8 +130,9 @@ enum Command {
         /// Where to put the files.
         #[arg(long, short)]
         out: PathBuf,
-        /// How many files to fetch at once.
-        #[arg(long, default_value_t = 4)]
+        /// How many files to fetch at once. Wikimedia rate-limits by address,
+        /// so two is usually plenty.
+        #[arg(long, default_value_t = 2)]
         parallel: usize,
     },
 

@@ -35,7 +35,7 @@ on:
       compression_level:
         description: 'The zstd level to write with. Higher is smaller and slower.'
         required: false
-        default: '9'
+        default: '19'
 
 permissions:
   id-token: write
@@ -82,7 +82,9 @@ jobs:
           jq -r '"- dump of \(.date)\n- \(.files | length) files"' dump.json >> "$GITHUB_STEP_SUMMARY"
 
       - name: The files
-        run: ./target/release/wkpd fetch --dump dump.json --out dumps --parallel 4
+        # Two at a time: Wikimedia rate-limits by address, and a run that
+        # gets limited fails on the last file it was fetching.
+        run: ./target/release/wkpd fetch --dump dump.json --out dumps --parallel 2
 
       - name: The pages
         # The verification is not optional: it is what turns "the converter
@@ -93,9 +95,9 @@ jobs:
             --out out \
             --verify \
             --shard-pages 200000 \
-            --row-group-rows 10000 \
+            --row-group-rows 1000 \
             --compression zstd \
-            --compression-level "${{ inputs.compression_level || '9' }}" \
+            --compression-level "${{ inputs.compression_level || '19' }}" \
             --source "$(jq -r .source dump.json)" \
             --dump-date "$(jq -r .date dump.json)"
 

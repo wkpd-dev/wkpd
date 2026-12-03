@@ -281,32 +281,65 @@ fn agent() -> ureq::Agent {
     ureq::Agent::new_with_config(config)
 }
 
+/// Why a file did not arrive.
+#[derive(Debug)]
+enum Failure {
+    /// The server asked us to slow down.
+    RateLimited,
+    /// The file arrived, but short.
+    Short { written: u64, expected: u64 },
+    /// Anything else.
+    Other(String),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::RateLimited => write!(f, "the server asked us to slow down"),
+            Failure::Short { written, expected } => {
+                write!(f, "got {written} of {expected} bytes")
+            }
+            Failure::Other(message) => write!(f, "{message}"),
+        }
+    }
+}
+
 /// Fetch one file, retrying a few times.
 fn fetch_one(file: &DumpFile, target: &Path) -> Result<()> {
     use std::io::Write;
 
-    let mut last = String::new();
-    for attempt in 1..=6 {
+    let mut last = Failure::Other("not tried".to_string());
+    for attempt in 1..=8 {
         match try_fetch(file, target) {
             Ok(_) => return Ok(()),
-            Err(error) => {
-                last = error.to_string();
+            Err(Failure::RateLimited) => {
+                last = Failure::RateLimited;
+                eprintln!("{}: rate limited, backing off", file.name);
+                // Wikimedia's limit is per address and lasts a while, so this
+                // waits longer than the other failures do.
+                std::thread::sleep(std::time::Duration::from_secs(60 * attempt));
+            }
+            Err(failure) => {
+                last = failure;
                 eprintln!("{}: {last}", file.name);
                 std::thread::sleep(std::time::Duration::from_secs(10 * attempt));
             }
         }
     }
-    bail!("{last}")
+    Err(anyhow::anyhow!("{last}"))
 }
 
 /// One attempt at a file.
-fn try_fetch(file: &DumpFile, target: &Path) -> Result<String> {
+fn try_fetch(file: &DumpFile, target: &Path) -> Result<String, Failure> {
     use std::io::Write;
 
-    let response = agent()
-        .get(&file.url)
-        .call()
-        .map_err(|error| anyhow::anyhow!("{}", describe(error)))?;
+    let response = agent().get(&file.url).call().map_err(|error| {
+        if let ureq::Error::StatusCode(429) = error {
+            Failure::RateLimited
+        } else {
+            Failure::Other(describe(error))
+        }
+    })?;
 
     let mut body = response.into_body();
     // The server says exactly how long the file is; the size in the listing is
@@ -314,23 +347,29 @@ fn try_fetch(file: &DumpFile, target: &Path) -> Result<String> {
     let exact = body.content_length();
     let mut reader = body.as_reader();
     let mut file_on_disk = std::fs::File::create(target)
-        .with_context(|| format!("creating {}", target.display()))?;
-    let written = std::io::copy(&mut reader, &mut file_on_disk)?;
-    file_on_disk.flush()?;
+        .map_err(|error| Failure::Other(error.to_string()))?;
+    let written = std::io::copy(&mut reader, &mut file_on_disk)
+        .map_err(|error| Failure::Other(error.to_string()))?;
+    file_on_disk
+        .flush()
+        .map_err(|error| Failure::Other(error.to_string()))?;
 
     if let Some(exact) = exact {
         if exact == written {
             return Ok(format!("{written} bytes"));
         }
-        return Err(anyhow::anyhow!("got {written} of {exact} bytes"));
+        return Err(Failure::Short {
+            written,
+            expected: exact,
+        });
     }
     if file.size == 0 || (written as f64 - file.size as f64).abs() <= file.size as f64 * 0.01 {
         return Ok(format!("{written} bytes"));
     }
-    Err(anyhow::anyhow!(
-        "got {written} bytes, expected about {}",
-        file.size
-    ))
+    Err(Failure::Short {
+        written,
+        expected: file.size,
+    })
 }
 
 /// What the server said, in words.
