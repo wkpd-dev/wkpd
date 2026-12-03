@@ -1,0 +1,149 @@
+# The dump, to Parquet.
+#
+# **What this is.** Once a month, each language's Wikipedia dump is turned into
+# Parquet and published, so that a program can ask a question of Wikipedia
+# without downloading a hundred gigabytes of XML first.
+#
+# **Why a runner and not a laptop.** The English dump is 27 GB compressed and
+# about 120 GB of XML, and the conversion takes hours. A GitHub runner has the
+# disk and the time; a laptop has neither, and it would have to be awake.
+#
+# **The identity.** The push is authenticated with the Hub's *Trusted
+# Publishers*: the job proves who it is with a GitHub OIDC token and gets back
+# a short-lived Hub token, so there is no `HF_TOKEN` to store or to leak. The
+# Hub side is configured per dataset repository — see the repository's
+# README — and the exchange fails with a clear message if it is not.
+#
+# **The whole snapshot, or nothing.** The dump of the current month is still
+# being written while this runs, so the converter takes the newest dump that
+# is *finished*, and every page is checked against the length and the hash the
+# dump itself carries. A page that does not check out stops the run.
+name: The dump, to Parquet
+
+on:
+  schedule:
+    # A little after five in the morning on the first of the month, so that
+    # the run does not pile up with everyone else's midnight jobs — and late
+    # enough that the dump of the previous month has been finished.
+    - cron: '23 5 1 * *'
+  workflow_dispatch:
+    inputs:
+      lang:
+        description: 'Which language to convert. Empty means every language.'
+        required: false
+        default: ''
+      compression_level:
+        description: 'The zstd level to write with. Higher is smaller and slower.'
+        required: false
+        default: '9'
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  # Two runs of the same language at once would race for the same repository.
+  group: wikipedia-${{ inputs.lang || 'every-language' }}
+  cancel-in-progress: false
+
+jobs:
+  convert:
+    name: Convert ${{ matrix.lang }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      # One language failing should not stop the others.
+      fail-fast: false
+      matrix:
+        lang: ${{ fromJSON(inputs.lang != '' && format('["{0}"]', inputs.lang) || '["en","zh","ja","de","fr","ru","es","it","pt","ar"]') }}
+    env:
+      # The Hub account the datasets live under. A repository variable, so that
+      # the account can be changed without touching the workflow.
+      HF_OWNER: ${{ vars.HF_OWNER || 'alantao' }}
+      HF_REPO: wkp-${{ matrix.lang }}
+      # This is what makes the exchange work: the resource the short-lived
+      # token is for. Every step that talks to the Hub needs it, because the
+      # client mints a fresh token when it sees it.
+      HF_OIDC_RESOURCE: datasets/${{ vars.HF_OWNER || 'alantao' }}/wkp-${{ matrix.lang }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The converter
+        run: cargo build --release
+
+      - name: The dump
+        run: |
+          set -euo pipefail
+          ./target/release/wkpd find --lang "${{ matrix.lang }}" > dump.json
+          cat dump.json | head -20
+          echo "---" >> "$GITHUB_STEP_SUMMARY"
+          echo "### ${{ matrix.lang }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '"- dump of \(.date)\n- \(.files | length) files"' dump.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The files
+        run: ./target/release/wkpd fetch --dump dump.json --out dumps --parallel 4
+
+      - name: The pages
+        # The verification is not optional: it is what turns "the converter
+        # ran" into "the converter ran correctly".
+        run: |
+          set -euo pipefail
+          ./target/release/wkpd convert dumps/*.bz2 \
+            --out out \
+            --verify \
+            --shard-pages 200000 \
+            --row-group-rows 10000 \
+            --compression zstd \
+            --compression-level "${{ inputs.compression_level || '9' }}" \
+            --source "$(jq -r .source dump.json)" \
+            --dump-date "$(jq -r .date dump.json)"
+
+      - name: The card
+        run: ./target/release/wkpd card --out out --lang "${{ matrix.lang }}"
+
+      - name: The client
+        run: python3 -m pip install --quiet 'huggingface_hub[hf_xet]>=1.19.0'
+
+      - name: The old files
+        # Only the latest snapshot is kept, so a shard that is no longer
+        # produced has to go: the number of pages changes from month to month,
+        # and the page id ranges with them.
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from huggingface_hub import HfApi
+
+          repo = f"{os.environ['HF_OWNER']}/{os.environ['HF_REPO']}"
+          api = HfApi()
+          remote = set(api.list_repo_files(repo, repo_type="dataset"))
+          local = {
+              str(path.relative_to("out"))
+              for path in Path("out").rglob("*")
+              if path.is_file()
+          }
+          # Dotfiles are the Hub's own bookkeeping and are left alone.
+          stale = sorted(f for f in remote - local if not f.startswith("."))
+          for name in stale:
+              print(f"removing {name}")
+              api.delete_file(name, repo, repo_type="dataset")
+          print(f"{len(remote)} files on the Hub, {len(local)} here, {len(stale)} to remove")
+          PY
+
+      - name: The upload
+        run: |
+          set -euo pipefail
+          hf upload "${{ env.HF_OWNER }}/${{ env.HF_REPO }}" out . \
+            --repo-type=dataset \
+            --commit-message "Wikipedia ${{ matrix.lang }}, $(jq -r .date dump.json)"
+
+      - name: What was published
+        run: |
+          set -euo pipefail
+          {
+            echo "- $(jq -r .pages out/manifest.json) pages"
+            echo "- $(jq '.shards | length' out/manifest.json) shards"
+            echo "- $(du -sh out | cut -f1) of Parquet"
+          } >> "$GITHUB_STEP_SUMMARY"
