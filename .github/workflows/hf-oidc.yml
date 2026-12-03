@@ -1,0 +1,135 @@
+# Prove that the Hugging Face OIDC exchange works, before anything depends on it.
+#
+# **Why a separate workflow and not a step of the real one.** The monthly
+# pipeline pushes tens of gigabytes and takes hours; if the exchange is broken
+# we want to know in ninety seconds, not three hours in. This workflow does
+# nothing but mint a GitHub OIDC id token, exchange it for a short-lived Hub
+# token, and report what came back — never the token itself.
+#
+# **The setup this depends on.** On the Hub, each dataset repository has its
+# own *Trusted Publishers* entry (Settings -> Trusted Publishers). The claims
+# there are checked against the claims GitHub puts in the id token, and they
+# must all match. This workflow prints the claims GitHub actually issued, so a
+# mismatch is visible without guessing.
+#
+# **Nothing is printed.** A token that reaches the log is a token that leaked.
+# The exchange response is reported as its shape — length, expiry, scopes — and
+# the id token is only ever reported as selected, non-secret claims.
+name: The OIDC exchange, proven
+
+on:
+  workflow_dispatch:
+    inputs:
+      owner:
+        description: 'The Hugging Face account or organization that owns the datasets.'
+        required: false
+        default: alantao
+      resource:
+        description: 'The Hub resource to ask for, e.g. datasets/alantao/wkp-en. Empty means "try them all".'
+        required: false
+        default: ''
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: hf-oidc
+  cancel-in-progress: true
+
+jobs:
+  prove:
+    name: Exchange the id token
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: The client
+        run: python3 -m pip install --quiet 'huggingface_hub>=1.19.0'
+
+      - name: What GitHub says about this job
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, json, os, urllib.request
+
+          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          token = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+          req = urllib.request.Request(
+              f"{url}&audience=https://huggingface.co",
+              headers={"Authorization": f"bearer {token}"},
+          )
+          id_token = json.load(urllib.request.urlopen(req))["value"]
+          claims = json.loads(base64.urlsafe_b64decode(id_token.split(".")[1] + "=="))
+
+          # The claims the Hub checks. These are facts about the job, not secrets.
+          interesting = (
+              "aud", "iss", "sub", "repository", "repository_owner",
+              "repository_id", "actor", "ref", "event_name",
+              "job_workflow_ref", "workflow_ref", "runner_environment",
+          )
+          print(json.dumps({k: claims.get(k) for k in interesting}, indent=2, sort_keys=True))
+          PY
+
+      - name: What the Hub says back
+        env:
+          HF_OWNER: ${{ inputs.owner }}
+          HF_RESOURCE: ${{ inputs.resource }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, urllib.request
+          from huggingface_hub._oidc import oidc_login
+
+          owner = os.environ["HF_OWNER"].strip()
+          wanted = os.environ["HF_RESOURCE"].strip()
+
+          # Which datasets does this account actually have? The publisher lives on
+          # one of them, so this is where the truth about the configuration is.
+          candidates = []
+          try:
+              req = urllib.request.Request(
+                  f"https://huggingface.co/api/datasets?author={owner}&limit=100",
+                  headers={"User-Agent": "wkpd/0.1"},
+              )
+              datasets = json.load(urllib.request.urlopen(req, timeout=30))
+              candidates = [f"datasets/{d['id']}" for d in datasets]
+              print(f"datasets owned by {owner}: {len(candidates)}")
+              for c in candidates:
+                  print(f"  {c}")
+          except Exception as exc:
+              print(f"could not list the datasets of {owner}: {type(exc).__name__}: {exc}")
+
+          if wanted:
+              candidates = [wanted] + [c for c in candidates if c != wanted]
+
+          print()
+          ok = []
+          for resource in candidates:
+              try:
+                  result = oidc_login(resource=resource)
+              except Exception as exc:
+                  message = " ".join(str(exc).split())[:400]
+                  print(f"FAIL  {resource}\n      {type(exc).__name__}: {message}")
+                  continue
+              token = result.get("access_token", "")
+              print(f"OK    {resource}")
+              print(f"      access_token: {len(token)} characters, expires_in: {result.get('expires_in')}s")
+              ok.append((resource, token))
+
+          if not ok:
+              raise SystemExit("no candidate resource could be exchanged")
+
+          # Who does the Hub think we are, and what may we do?
+          resource, token = ok[0]
+          req = urllib.request.Request(
+              "https://huggingface.co/api/whoami-v2",
+              headers={"Authorization": f"Bearer {token}", "User-Agent": "wkpd/0.1"},
+          )
+          me = json.load(urllib.request.urlopen(req, timeout=30))
+          print()
+          print(f"identity: {me.get('name')} ({me.get('type')})")
+          print(f"scopes:   {me.get('auth', {}).get('accessToken', {}).get('role')}")
+          print(f"fine-grained permissions: {me.get('auth', {}).get('accessToken', {}).get('fineGrained')}")
+          print()
+          print(f"usable resources: {[r for r, _ in ok]}")
+          PY
