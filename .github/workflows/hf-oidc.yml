@@ -83,24 +83,49 @@ jobs:
           owner = os.environ["HF_OWNER"].strip()
           wanted = os.environ["HF_RESOURCE"].strip()
 
-          # Which datasets does this account actually have? The publisher lives on
-          # one of them, so this is where the truth about the configuration is.
+          def get(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "wkpd/0.1"})
+              return json.load(urllib.request.urlopen(req, timeout=30))
+
+          # What does this account actually have? A Trusted Publisher lives on one
+          # repository, and the Hub has four kinds of repository — so look at all
+          # of them, and remember that a *private* one is invisible from here.
           candidates = []
+          for kind in ("models", "datasets", "spaces"):
+              try:
+                  repos = get(f"https://huggingface.co/api/{kind}?author={owner}&limit=100")
+                  ids = [r["id"] for r in repos]
+                  print(f"{kind} owned by {owner}: {len(ids)}")
+                  for i in ids:
+                      print(f"  {kind}/{i}")
+                  candidates += [f"{kind}/{i}" for i in ids]
+              except Exception as exc:
+                  print(f"could not list the {kind} of {owner}: {type(exc).__name__}: {exc}")
+
           try:
-              req = urllib.request.Request(
-                  f"https://huggingface.co/api/datasets?author={owner}&limit=100",
-                  headers={"User-Agent": "wkpd/0.1"},
-              )
-              datasets = json.load(urllib.request.urlopen(req, timeout=30))
-              candidates = [f"datasets/{d['id']}" for d in datasets]
-              print(f"datasets owned by {owner}: {len(candidates)}")
-              for c in candidates:
-                  print(f"  {c}")
+              profile = get(f"https://huggingface.co/api/users/{owner}/overview")
+              print(f"profile: {profile.get('name')} ({profile.get('type')}), fullname {profile.get('fullname')!r}")
           except Exception as exc:
-              print(f"could not list the datasets of {owner}: {type(exc).__name__}: {exc}")
+              print(f"could not read the profile of {owner}: {type(exc).__name__}: {exc}")
+
+          # The account-level CI/CD identity is another place a publisher can live;
+          # it is addressed by the bare username.
+          candidates.append(owner)
+
+          # And the names this project intends to use, so a publisher that is
+          # already on one of them is found even if the repository is private.
+          for name in ("wkp-en", "wkp-zh", "wkp-ja", "wkp-de", "wkp-fr", "wkp-ru", "wkp-es", "wkp-it", "wkp-pt", "wkp-ar"):
+              candidates.append(f"datasets/{owner}/{name}")
 
           if wanted:
               candidates = [wanted] + [c for c in candidates if c != wanted]
+
+          seen, unique = set(), []
+          for c in candidates:
+              if c not in seen:
+                  seen.add(c)
+                  unique.append(c)
+          candidates = unique
 
           print()
           ok = []
