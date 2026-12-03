@@ -35,7 +35,7 @@ on:
       compression_level:
         description: 'The zstd level to write with. Higher is smaller and slower.'
         required: false
-        default: '19'
+        default: '9'
 
 permissions:
   id-token: write
@@ -97,7 +97,7 @@ jobs:
             --shard-pages 200000 \
             --row-group-rows 1000 \
             --compression zstd \
-            --compression-level "${{ inputs.compression_level || '19' }}" \
+            --compression-level "${{ inputs.compression_level || '9' }}" \
             --source "$(jq -r .source dump.json)" \
             --dump-date "$(jq -r .date dump.json)"
 
