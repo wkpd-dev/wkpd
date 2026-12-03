@@ -189,7 +189,10 @@ fn job_is_done(base_url: &str) -> Result<bool> {
 /// The size in the listing, which is written as `287.0M`, `1.2G` or a count.
 fn parse_size(text: &str) -> Option<u64> {
     let text = text.trim();
-    let split = text.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+    // A count with no unit is a count.
+    let Some(split) = text.find(|c: char| !c.is_ascii_digit() && c != '.') else {
+        return text.parse::<u64>().ok();
+    };
     let (number, unit) = text.split_at(split);
     let number: f64 = number.parse().ok()?;
     // The unit is followed by the rest of the HTML, so only its letters are

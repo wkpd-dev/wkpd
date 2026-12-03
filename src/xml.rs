@@ -319,7 +319,7 @@ impl<R: BufRead> PageParser<R> {
         // keeps its real content in tables of its own and stores a one-byte
         // stub in the revision, so the length and the hash the dump gives
         // describe that stub and not the text the dump exports.
-        if self.page_model != "wikitext" {
+        if !self.page_model.is_empty() && self.page_model != "wikitext" {
             self.checks.other_models += 1;
             return Ok(());
         }
