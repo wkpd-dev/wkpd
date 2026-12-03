@@ -14,6 +14,7 @@
 //! re-parse of the dump.
 
 mod build;
+mod dump;
 mod parse;
 mod schema;
 mod xml;
@@ -65,6 +66,73 @@ enum Command {
         /// The compression level, when the codec has one.
         #[arg(long)]
         compression_level: Option<i32>,
+        /// Where the dump came from, for the manifest.
+        #[arg(long, default_value = "")]
+        source: String,
+        /// The date of the dump, for the manifest.
+        #[arg(long, default_value = "")]
+        dump_date: String,
+    },
+
+    /// Convert a dump into shards, in one pass and without a cache.
+    Convert {
+        /// The dump split files to read.
+        #[arg(required = true)]
+        input: Vec<PathBuf>,
+        /// Where to put the shards.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// How many pages go in one shard.
+        #[arg(long, default_value_t = 200_000)]
+        shard_pages: usize,
+        /// How many rows go in one row group.
+        #[arg(long, default_value_t = 10_000)]
+        row_group_rows: usize,
+        /// The codec for the pages column.
+        #[arg(long, default_value = "zstd")]
+        compression: String,
+        /// The compression level, when the codec has one.
+        #[arg(long)]
+        compression_level: Option<i32>,
+        /// Check every page's text against the length and hash the dump gives.
+        #[arg(long)]
+        verify: bool,
+        /// Where the dump came from, for the manifest.
+        #[arg(long, default_value = "")]
+        source: String,
+        /// The date of the dump, for the manifest.
+        #[arg(long, default_value = "")]
+        dump_date: String,
+    },
+
+    /// Write the dataset card.
+    Card {
+        /// The built dataset, which holds the manifest.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// The language, for the card's title.
+        #[arg(long)]
+        lang: String,
+    },
+
+    /// Find the newest finished dump of a language.
+    Find {
+        /// The language code, e.g. `en` or `zh`.
+        #[arg(long)]
+        lang: String,
+    },
+
+    /// Fetch the files of a dump.
+    Fetch {
+        /// The dump to fetch, as `wkpd find` printed it.
+        #[arg(long)]
+        dump: PathBuf,
+        /// Where to put the files.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// How many files to fetch at once.
+        #[arg(long, default_value_t = 4)]
+        parallel: usize,
     },
 
     /// Measure what the encodings cost.
@@ -89,8 +157,7 @@ fn main() -> Result<()> {
             verify,
         } => {
             let mut total = parse::ParseReport::default();
-            for path in &input {
-                let report = parse::parse_split(path, &out, verify)?;
+            for (path, report) in input.iter().zip(parse::parse_all(&input, &out, verify)?) {
                 eprintln!(
                     "{}: {} pages, {:.1} MB of text, {} namespaces, {} redirects",
                     path.display(),
@@ -108,15 +175,21 @@ fn main() -> Result<()> {
                 total.bytes_checked += report.bytes_checked;
                 total.sha1_checked += report.sha1_checked;
                 total.crlf_pages += report.crlf_pages;
+                total.other_models += report.other_models;
+                total.stripped_pages += report.stripped_pages;
+                total.bytes_disagree += report.bytes_disagree;
             }
             eprintln!(
-                "total: {} pages, {:.1} MB of text, {} redirects, {} length checks, {} hash checks, {} saved with CRLF",
+                "total: {} pages, {:.1} MB of text, {} redirects, {} length checks, {} hash checks, {} saved with CRLF, {} without a trailing newline, {} not wikitext, {} byte counts disagree",
                 total.pages,
                 total.bytes as f64 / 1_048_576.0,
                 total.redirects,
                 total.bytes_checked,
                 total.sha1_checked,
                 total.crlf_pages,
+                total.other_models,
+                total.stripped_pages,
+                total.bytes_disagree,
             );
             let mut namespaces: Vec<_> = total.namespaces.iter().collect();
             namespaces.sort_by_key(|(ns, _)| **ns);
@@ -134,12 +207,16 @@ fn main() -> Result<()> {
             row_group_rows,
             compression,
             compression_level,
+            source,
+            dump_date,
         } => {
             let options = build::WriteOptions {
                 shard_pages,
                 row_group_rows,
                 compression: compression.clone(),
                 compression_level,
+                source,
+                dump_date,
                 ..Default::default()
             };
             let report = build::build(&cache, &out, &options)?;
@@ -149,6 +226,55 @@ fn main() -> Result<()> {
                 report.pages,
                 report.bytes as f64 / 1_048_576.0,
             );
+        }
+        Command::Find { lang } => {
+            let dump = dump::latest_complete(&lang)?;
+            println!("{}", serde_json::to_string_pretty(&dump)?);
+        }
+        Command::Fetch {
+            dump,
+            out,
+            parallel,
+        } => {
+            let text = std::fs::read_to_string(&dump)?;
+            let found: dump::Dump = serde_json::from_str(&text)?;
+            dump::fetch(&found, &out, parallel)?;
+            eprintln!("fetched {} files into {}", found.files.len(), out.display());
+        }
+        Command::Convert {
+            input,
+            out,
+            shard_pages,
+            row_group_rows,
+            compression,
+            compression_level,
+            verify,
+            source,
+            dump_date,
+        } => {
+            let options = build::WriteOptions {
+                shard_pages,
+                row_group_rows,
+                compression,
+                compression_level,
+                source,
+                dump_date,
+                ..Default::default()
+            };
+            let report = build::convert(&input, &out, &options, verify)?;
+            eprintln!(
+                "{} shards, {} pages, {:.1} MB of Parquet",
+                report.shards,
+                report.pages,
+                report.bytes as f64 / 1_048_576.0,
+            );
+        }
+        Command::Card { out, lang } => {
+            let manifest: build::Manifest =
+                serde_json::from_slice(&std::fs::read(out.join("manifest.json"))?)?;
+            let path = out.join("README.md");
+            build::card(&path, &lang, &manifest)?;
+            eprintln!("wrote {}", path.display());
         }
         Command::Bench {
             cache,

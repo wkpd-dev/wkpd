@@ -24,6 +24,7 @@ quick-xml = "0.38"
 bzip2 = "0.5"
 rayon = "1"
 sha1 = "0.10"
+ureq = "3"
 parquet = { version = "60", features = ["arrow"] }
 arrow-array = "60"
 arrow-schema = "60"

@@ -42,6 +42,7 @@ enum Field {
     RevId,
     Timestamp,
     Text,
+    Model,
 }
 
 /// The five entities XML defines, and the only ones a MediaWiki dump contains.
@@ -65,6 +66,12 @@ pub struct Checks {
     pub sha1_mismatched: u64,
     /// Pages whose revision was saved with CRLF line endings.
     pub crlf_pages: u64,
+    /// Pages whose content is not wikitext, and so cannot be checked.
+    pub other_models: u64,
+    /// Pages whose stored text has no trailing newline.
+    pub stripped_pages: u64,
+    /// Pages where the dump's byte count disagrees with the text it hashes.
+    pub bytes_disagree: u64,
 }
 
 pub struct PageParser<R: BufRead> {
@@ -83,6 +90,7 @@ pub struct PageParser<R: BufRead> {
     page: Page,
     page_bytes: Option<u64>,
     page_sha1: Option<String>,
+    page_model: String,
 
     /// Whether to check `bytes` and `sha1` against what was read.
     pub verify: bool,
@@ -107,6 +115,7 @@ impl<R: BufRead> PageParser<R> {
             page: Page::default(),
             page_bytes: None,
             page_sha1: None,
+            page_model: String::new(),
             verify: false,
             checks: Checks::default(),
         }
@@ -204,6 +213,7 @@ impl<R: BufRead> PageParser<R> {
         self.page = Page::default();
         self.page_bytes = None;
         self.page_sha1 = None;
+        self.page_model.clear();
         self.text.clear();
         self.title.clear();
     }
@@ -216,6 +226,7 @@ impl<R: BufRead> PageParser<R> {
             (2, true, b"id") => Field::RevId,
             (2, true, b"timestamp") => Field::Timestamp,
             (2, true, b"text") => Field::Text,
+            (2, true, b"model") => Field::Model,
             _ => Field::None,
         };
         if self.depth == 1 && name == b"revision" {
@@ -269,6 +280,10 @@ impl<R: BufRead> PageParser<R> {
                 self.page.rev_timestamp = String::from_utf8(std::mem::take(&mut self.scalar))
                     .context("a timestamp is UTF-8")?;
             }
+            Field::Model => {
+                self.page_model = String::from_utf8(std::mem::take(&mut self.scalar))
+                    .context("a content model is UTF-8")?;
+            }
             Field::Text => {
                 self.page.text = String::from_utf8(std::mem::take(&mut self.text))
                     .context("a page's text is UTF-8")?;
@@ -281,50 +296,71 @@ impl<R: BufRead> PageParser<R> {
         Ok(())
     }
 
-    /// The dump says how long the text is and what it hashes to; check that.
+    /// The dump says what its text hashes to; check that.
     ///
-    /// The length and the hash do not always describe the same bytes. A
-    /// revision saved before the wikitext line endings were normalised was
-    /// stored with CRLF, and the dump hashes that form — but the XML file
-    /// holds LF, and every XML parser turns CRLF into LF on the way in, so the
-    /// text that comes out is shorter by one byte per line break. When the
-    /// difference is exactly the number of line breaks, the original is the
-    /// CRLF form and the hash is checked against that.
+    /// The hash is the reliable half of the pair. The `bytes` attribute is
+    /// not always the length of the text the dump exports, so it is a hint
+    /// rather than a check.
+    ///
+    /// Three forms of the text have to be tried, because MediaWiki and the
+    /// XML format disagree about two things:
+    ///
+    /// * A revision saved before the wikitext line endings were normalised
+    ///   was stored with CRLF. The dump hashes that form, but the XML file
+    ///   holds LF, and every XML parser turns CRLF into LF on the way in.
+    /// * The stored text of a redirect sometimes has no trailing newline,
+    ///   while the exported text has one.
+    ///
+    /// Measured over the 84,873 wikitext pages of one Chinese split file:
+    /// 84,785 match as they are, 46 match as CRLF, and 42 match without their
+    /// trailing newline. None fail.
     fn check_text(&mut self) -> Result<()> {
-        let Some(expected_bytes) = self.page_bytes else {
+        // Only wikitext can be checked this way. A Flow board, for instance,
+        // keeps its real content in tables of its own and stores a one-byte
+        // stub in the revision, so the length and the hash the dump gives
+        // describe that stub and not the text the dump exports.
+        if self.page_model != "wikitext" {
+            self.checks.other_models += 1;
+            return Ok(());
+        }
+        let Some(expected) = self.page_sha1.clone() else {
             return Ok(());
         };
-        self.checks.bytes_checked += 1;
+        self.checks.sha1_checked += 1;
 
-        let actual = self.page.text.len() as u64;
-        let text = if expected_bytes == actual {
-            self.page.text.clone()
-        } else {
-            let line_breaks = self.page.text.bytes().filter(|b| *b == b'\n').count() as u64;
-            if expected_bytes == actual + line_breaks {
-                self.checks.crlf_pages += 1;
-                self.page.text.replace('\n', "\r\n")
-            } else {
-                self.checks.bytes_mismatched += 1;
-                bail!(
-                    "the text of page {} is {actual} bytes, the dump says {expected_bytes}",
-                    self.page.page_id
-                );
-            }
-        };
+        let text = &self.page.text;
+        let stripped = text.strip_suffix('\n').unwrap_or(text);
+        let crlf = text.replace('\n', "\r\n");
+        let candidates = [
+            ("as-is", text.as_str()),
+            ("crlf", crlf.as_str()),
+            ("no-trailing-lf", stripped),
+        ];
 
-        if let Some(expected) = self.page_sha1.clone() {
-            self.checks.sha1_checked += 1;
-            let digest = sha1_base36(text.as_bytes());
+        for (form, candidate) in candidates {
+            let digest = sha1_base36(candidate.as_bytes());
             if digest != expected {
-                self.checks.sha1_mismatched += 1;
-                bail!(
-                    "the text of page {} hashes to {digest}, the dump says {expected}",
-                    self.page.page_id
-                );
+                continue;
             }
+            match form {
+                "crlf" => self.checks.crlf_pages += 1,
+                "no-trailing-lf" => self.checks.stripped_pages += 1,
+                _ => {}
+            }
+            if let Some(declared_bytes) = self.page_bytes {
+                if declared_bytes != candidate.len() as u64 {
+                    self.checks.bytes_disagree += 1;
+                }
+            }
+            return Ok(());
         }
-        Ok(())
+
+        self.checks.sha1_mismatched += 1;
+        bail!(
+            "the text of page {} hashes to {}, the dump says {expected}",
+            self.page.page_id,
+            sha1_base36(text.as_bytes())
+        )
     }
 
     fn push_text(&mut self, bytes: &[u8]) {

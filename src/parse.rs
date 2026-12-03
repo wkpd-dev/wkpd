@@ -9,6 +9,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
+
 use anyhow::{Context, Result};
 use arrow_array::RecordBatch;
 use arrow_ipc::writer::{FileWriter, IpcWriteOptions};
@@ -27,6 +29,9 @@ pub struct ParseReport {
     pub bytes_checked: u64,
     pub sha1_checked: u64,
     pub crlf_pages: u64,
+    pub other_models: u64,
+    pub stripped_pages: u64,
+    pub bytes_disagree: u64,
 }
 
 /// Read one split file of a dump into the cache.
@@ -70,6 +75,9 @@ pub fn parse_split(input: &Path, cache_dir: &Path, verify: bool) -> Result<Parse
     report.bytes_checked = parser.checks.bytes_checked;
     report.sha1_checked = parser.checks.sha1_checked;
     report.crlf_pages = parser.checks.crlf_pages;
+    report.other_models = parser.checks.other_models;
+    report.stripped_pages = parser.checks.stripped_pages;
+    report.bytes_disagree = parser.checks.bytes_disagree;
 
     std::fs::create_dir_all(cache_dir)
         .with_context(|| format!("creating {}", cache_dir.display()))?;
@@ -106,4 +114,38 @@ fn write_ipc(path: &Path, batches: &[RecordBatch]) -> Result<()> {
     }
     writer.finish()?;
     Ok(())
+}
+
+/// Read every split file of a dump into the cache, in parallel.
+///
+/// The split files of a dump are independent documents, so there is nothing
+/// to coordinate: each one is read, parsed and written on its own.
+pub fn parse_all(inputs: &[PathBuf], cache_dir: &Path, verify: bool) -> Result<Vec<ParseReport>> {
+    inputs
+        .par_iter()
+        .map(|path| parse_split(path, cache_dir, verify))
+        .collect()
+}
+
+/// A parser over one split file of a dump.
+pub fn page_parser(
+    input: &Path,
+    verify: bool,
+) -> Result<crate::xml::PageParser<Box<dyn std::io::BufRead>>> {
+    let file = File::open(input).with_context(|| format!("opening {}", input.display()))?;
+    // Wikimedia writes its dumps as *multistream* bzip2: several bzip2
+    // streams in one file. A plain decoder stops at the end of the first one
+    // and reports a clean end of input — on the English dump that is 2,752
+    // bytes and a handful of pages, silently.
+    let reader: Box<dyn std::io::BufRead> = if input.extension().is_some_and(|e| e == "bz2") {
+        Box::new(BufReader::with_capacity(
+            1 << 20,
+            bzip2::read::MultiBzDecoder::new(file),
+        ))
+    } else {
+        Box::new(BufReader::with_capacity(1 << 20, file))
+    };
+    let mut parser = crate::xml::PageParser::new(reader);
+    parser.verify = verify;
+    Ok(parser)
 }

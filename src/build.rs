@@ -29,15 +29,19 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::reader::FileReader as _;
 use parquet::file::serialized_reader::SerializedFileReader;
 use parquet::schema::types::ColumnPath;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::schema::{index_schema, page_schema};
+use crate::schema::{index_schema, page_schema, PageBuilder};
 
 /// How to write.
 #[derive(Debug, Clone)]
 pub struct WriteOptions {
     pub shard_pages: usize,
     pub row_group_rows: usize,
+    /// Where the dump came from, for the manifest.
+    pub source: String,
+    /// The date of the dump, for the manifest.
+    pub dump_date: String,
     pub compression: String,
     pub compression_level: Option<i32>,
     /// Per-column encodings, e.g. `page_id` -> `delta`.
@@ -51,6 +55,8 @@ impl Default for WriteOptions {
         Self {
             shard_pages: 200_000,
             row_group_rows: 10_000,
+            source: String::new(),
+            dump_date: String::new(),
             compression: "zstd".to_string(),
             compression_level: None,
             column_encodings: HashMap::new(),
@@ -71,18 +77,19 @@ pub struct BuildReport {
 }
 
 /// What the manifest says.
-#[derive(Debug, Serialize)]
-struct Manifest {
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Manifest {
     format_version: u32,
     pages: u64,
     shards: Vec<ShardEntry>,
     index: IndexEntry,
     license: String,
     source: String,
+    dump_date: String,
 }
 
-#[derive(Debug, Serialize)]
-struct ShardEntry {
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ShardEntry {
     file: String,
     page_id_min: i32,
     page_id_max: i32,
@@ -90,8 +97,8 @@ struct ShardEntry {
     bytes: u64,
 }
 
-#[derive(Debug, Serialize)]
-struct IndexEntry {
+#[derive(Debug, Serialize, Deserialize)]
+pub struct IndexEntry {
     file: String,
     rows: u64,
     bytes: u64,
@@ -212,7 +219,8 @@ pub fn build(cache: &Path, out: &Path, options: &WriteOptions) -> Result<BuildRe
             bytes: index_bytes,
         },
         license: "CC BY-SA 4.0".to_string(),
-        source: "https://dumps.wikimedia.org/".to_string(),
+        source: options.source.clone(),
+        dump_date: options.dump_date.clone(),
     };
     let manifest_path = out.join("manifest.json");
     std::fs::write(
@@ -401,50 +409,154 @@ pub struct BenchEntry {
     pub dictionary: bool,
     pub row_group_rows: usize,
     pub shard_pages: usize,
+    /// The size of the text before any compression.
+    pub raw_bytes: u64,
     pub total_bytes: u64,
     pub index_bytes: u64,
     pub bytes_per_page: f64,
+    /// How many times smaller the Parquet is than the text it holds.
+    pub ratio: f64,
     /// The bytes a point lookup has to fetch: the row group that holds the page.
     pub lookup_bytes_p50: u64,
     pub lookup_bytes_max: u64,
 }
 
 /// Measure a range of encodings over the same cache.
+///
+/// Two numbers matter and they pull in opposite directions: how many bytes the
+/// whole thing takes, and how many bytes a single lookup has to read. A codec
+/// that squeezes harder also decompresses slower, and a bigger row group
+/// reads more for a point lookup while helping a scan.
 pub fn bench(cache: &Path, out: &Path, shard_pages: usize) -> Result<Vec<BenchEntry>> {
+    let raw_bytes = raw_text_bytes(cache)?;
     let mut entries = Vec::new();
-    let candidates: Vec<(String, WriteOptions)> = vec![
-        ("snappy".to_string(), WriteOptions { compression: "snappy".into(), ..Default::default() }),
-        ("zstd-1".to_string(), WriteOptions { compression: "zstd".into(), compression_level: Some(1), ..Default::default() }),
-        ("zstd-3".to_string(), WriteOptions { compression: "zstd".into(), compression_level: Some(3), ..Default::default() }),
-        ("zstd-9".to_string(), WriteOptions { compression: "zstd".into(), compression_level: Some(9), ..Default::default() }),
-        ("zstd-19".to_string(), WriteOptions { compression: "zstd".into(), compression_level: Some(19), ..Default::default() }),
-        ("brotli".to_string(), WriteOptions { compression: "brotli".into(), ..Default::default() }),
-    ];
+
+    let mut candidates: Vec<(String, WriteOptions)> = Vec::new();
+
+    // The codecs.
+    for (name, compression, level) in [
+        ("snappy", "snappy", None),
+        ("zstd-1", "zstd", Some(1)),
+        ("zstd-3", "zstd", Some(3)),
+        ("zstd-9", "zstd", Some(9)),
+        ("zstd-19", "zstd", Some(19)),
+        ("brotli", "brotli", None),
+    ] {
+        candidates.push((
+            name.to_string(),
+            WriteOptions {
+                compression: compression.to_string(),
+                compression_level: level,
+                ..Default::default()
+            },
+        ));
+    }
+
+    // The row group size, which decides how much a point lookup reads.
+    for rows in [100_usize, 1_000, 10_000, 100_000] {
+        candidates.push((
+            format!("zstd-3/rows-{rows}"),
+            WriteOptions {
+                compression: "zstd".to_string(),
+                compression_level: Some(3),
+                row_group_rows: rows,
+                ..Default::default()
+            },
+        ));
+    }
+
+    // The dictionary.
+    candidates.push((
+        "zstd-3/no-dictionary".to_string(),
+        WriteOptions {
+            compression: "zstd".to_string(),
+            compression_level: Some(3),
+            dictionary: false,
+            ..Default::default()
+        },
+    ));
+
+    // The per-column encodings.
+    let mut encodings = HashMap::new();
+    encodings.insert("page_id".to_string(), "delta".to_string());
+    encodings.insert("revision_id".to_string(), "delta".to_string());
+    encodings.insert("ns".to_string(), "delta".to_string());
+    candidates.push((
+        "zstd-3/delta-scalars".to_string(),
+        WriteOptions {
+            compression: "zstd".to_string(),
+            compression_level: Some(3),
+            column_encodings: encodings,
+            ..Default::default()
+        },
+    ));
+
+    let mut encodings = HashMap::new();
+    encodings.insert("title".to_string(), "delta_length_byte_array".to_string());
+    encodings.insert("redirect_title".to_string(), "delta_length_byte_array".to_string());
+    candidates.push((
+        "zstd-3/delta-strings".to_string(),
+        WriteOptions {
+            compression: "zstd".to_string(),
+            compression_level: Some(3),
+            column_encodings: encodings,
+            ..Default::default()
+        },
+    ));
 
     for (name, mut options) in candidates {
-        let label = name.clone();
         options.shard_pages = shard_pages;
-        let dir = out.join(format!("bench-{name}"));
+        let dir = out.join(format!("bench-{}", name.replace('/', "-")));
         let _ = std::fs::remove_dir_all(&dir);
         let report = build(cache, &dir, &options)?;
-        let lookups = lookup_bytes(&dir)?;
+        let (p50, max) = lookup_bytes(&dir)?;
+        eprintln!(
+            "{name:26} {:8.1} MB  {:7.1} KB/page  lookup {:7.1} MB",
+            report.bytes as f64 / 1_048_576.0,
+            report.bytes as f64 / report.pages.max(1) as f64 / 1024.0,
+            p50 as f64 / 1_048_576.0,
+        );
         entries.push(BenchEntry {
-            name: label,
+            name,
             compression: options.compression.clone(),
             compression_level: options.compression_level,
             column_encodings: options.column_encodings.clone(),
             dictionary: options.dictionary,
             row_group_rows: options.row_group_rows,
             shard_pages: options.shard_pages,
+            raw_bytes,
             total_bytes: report.bytes,
             index_bytes: report.index_bytes,
             bytes_per_page: report.bytes as f64 / report.pages.max(1) as f64,
-            lookup_bytes_p50: lookups.0,
-            lookup_bytes_max: lookups.1,
+            ratio: raw_bytes as f64 / report.bytes.max(1) as f64,
+            lookup_bytes_p50: p50,
+            lookup_bytes_max: max,
         });
-        eprintln!("{name}: {} shards, {:.1} MB", report.shards, report.bytes as f64 / 1_048_576.0);
     }
     Ok(entries)
+}
+
+/// How many bytes of text the cache holds, before any compression.
+fn raw_text_bytes(cache: &Path) -> Result<u64> {
+    let mut total = 0u64;
+    for path in cache_files(cache)? {
+        let reader = FileReader::try_new(
+            BufReader::with_capacity(1 << 20, File::open(&path)?),
+            None,
+        )?;
+        for batch in reader {
+            let batch = batch?;
+            let text = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .expect("text is a string");
+            for value in text.iter() {
+                total += value.map(|v| v.len() as u64).unwrap_or(0);
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// How many bytes a point lookup has to read, measured from the row groups.
@@ -474,4 +586,236 @@ fn lookup_bytes(dir: &Path) -> Result<(u64, u64)> {
     }
     sizes.sort_unstable();
     Ok((sizes[sizes.len() / 2], *sizes.last().unwrap()))
+}
+
+/// Write the dataset card.
+///
+/// The card is what a person lands on when they follow a link to the dataset,
+/// so it says where the data came from, when it was taken, what is in it, and
+/// what the rules are.
+pub fn card(path: &Path, lang: &str, manifest: &Manifest) -> Result<()> {
+    let dump_date = &manifest.dump_date;
+    let source = &manifest.source;
+    let pages = manifest.pages;
+    let shards = manifest.shards.len();
+    let bytes: u64 = manifest.shards.iter().map(|s| s.bytes).sum();
+    let mut text = String::new();
+    text.push_str("---\n");
+    text.push_str(&format!("language:\n  - {lang}\n"));
+    text.push_str("license: cc-by-sa-4.0\n");
+    text.push_str("task_categories:\n  - text\n");
+    text.push_str(&format!("pretty_name: Wikipedia ({lang})\n"));
+    text.push_str("format:\n  - parquet\n");
+    text.push_str("---\n\n");
+    text.push_str(&format!("# Wikipedia ({lang})\n\n"));
+    text.push_str(
+        "The current articles of Wikipedia, as Parquet. Every page of the \
+         language's article dump, with its text, its namespace, and whether it \
+         is a redirect.\n\n",
+    );
+    text.push_str("## What is in it\n\n");
+    text.push_str(&format!("- {lang} articles dump, {dump_date}\n"));
+    text.push_str(&format!("- {pages} pages\n"));
+    text.push_str(&format!("- {shards} shards\n"));
+    text.push_str(&format!("- {:.1} GB of Parquet\n\n", bytes as f64 / 1_000_000_000.0));
+    text.push_str("## The shape of a page\n\n");
+    text.push_str("| column | type | what it is |\n|---|---|---|\n");
+    text.push_str("| `page_id` | int32 | the page's number, which never changes |\n");
+    text.push_str("| `title` | string | the title, as it was when the dump was taken |\n");
+    text.push_str("| `ns` | int32 | the namespace; 0 is an article |\n");
+    text.push_str("| `text` | string | the wikitext |\n");
+    text.push_str("| `is_redirect` | boolean | whether the page is a redirect |\n");
+    text.push_str("| `redirect_title` | string | where the redirect points |\n");
+    text.push_str("| `rev_timestamp` | string | when the page was last changed |\n");
+    text.push_str("| `revision_id` | int64 | which revision this is |\n\n");
+    text.push_str("The dump holds more than articles: it holds the categories and \
+                   the templates as well, which is why `ns` is there.\n\n");
+    text.push_str("## Finding a page\n\n");
+    text.push_str("`index/index.parquet` maps a title to its page and to the \
+                   shard the page is in, sorted by title so that a lookup is a \
+                   range scan rather than a table scan.\n\n");
+    text.push_str("```sql\n");
+    text.push_str("SELECT text FROM read_parquet('data/*.parquet')\n");
+    text.push_str("WHERE page_id = 42;\n```\n\n");
+    text.push_str("## Where it came from\n\n");
+    text.push_str(&format!("The dump of {dump_date}: <{source}>\n\n"));
+    text.push_str("## The rules\n\n");
+    text.push_str("The text of Wikipedia is under CC BY-SA 4.0. Attribution goes \
+                   to the Wikipedia contributors, whose work this is.\n");
+    std::fs::write(path, text)?;
+    Ok(())
+}
+
+/// Convert a dump into shards in one pass.
+///
+/// The cache is what makes the compression experiments cheap, but it is also
+/// what makes them possible only with room to spare: the English dump would
+/// need tens of gigabytes of cache on a machine that has tens of gigabytes of
+/// disk. This path has none of that. The dump is read, the shards are
+/// written, and the text is never held anywhere but in the shard being
+/// written.
+pub fn convert(
+    inputs: &[PathBuf],
+    out: &Path,
+    options: &WriteOptions,
+    verify: bool,
+) -> Result<BuildReport> {
+    let data_dir = out.join("data");
+    let index_dir = out.join("index");
+    std::fs::create_dir_all(&data_dir)?;
+    std::fs::create_dir_all(&index_dir)?;
+
+    let properties = writer_properties(options)?;
+    let mut report = BuildReport::default();
+    let mut shards: Vec<ShardEntry> = Vec::new();
+    let mut index_rows: Vec<IndexRow> = Vec::new();
+
+    let mut shard_number = 0u32;
+    let mut builder = PageBuilder::new();
+    let mut writer: Option<ArrowWriter<BufWriter<File>>> = None;
+    let mut shard_rows = 0usize;
+    let mut shard_min = i32::MAX;
+    let mut shard_max = i32::MIN;
+    let temporary = data_dir.join("shard-in-progress.parquet");
+
+    for path in inputs {
+        let mut parser = crate::parse::page_parser(path, verify)?;
+        while let Some(page) = parser.next_page()? {
+            if shard_rows >= options.shard_pages {
+                // The pages of this shard that have not been written yet go
+                // out with it.
+                if !builder.is_empty() {
+                    let record = builder.finish();
+                    writer.as_mut().expect("the writer is there").write(&record)?;
+                }
+                close_shard(
+                    &mut writer,
+                    &temporary,
+                    &data_dir,
+                    shard_number,
+                    shard_min,
+                    shard_max,
+                    shard_rows,
+                    &mut shards,
+                    &mut index_rows,
+                    shard_number,
+                )?;
+                shard_number += 1;
+                shard_rows = 0;
+                shard_min = i32::MAX;
+                shard_max = i32::MIN;
+            }
+
+            if writer.is_none() {
+                let file = File::create(&temporary)?;
+                writer = Some(ArrowWriter::try_new(
+                    BufWriter::with_capacity(1 << 20, file),
+                    page_schema(),
+                    Some(properties.clone()),
+                )?);
+            }
+
+            shard_min = shard_min.min(page.page_id);
+            shard_max = shard_max.max(page.page_id);
+            shard_rows += 1;
+
+            index_rows.push(IndexRow {
+                title: page.title.clone(),
+                page_id: page.page_id,
+                ns: page.ns,
+                is_redirect: page.is_redirect,
+                shard: shard_number,
+            });
+
+            builder.push(&page);
+            if builder.len() >= 65_536 {
+                let record = builder.finish();
+                writer.as_mut().expect("the writer is there").write(&record)?;
+            }
+        }
+    }
+    if !builder.is_empty() {
+        let record = builder.finish();
+        if let Some(w) = writer.as_mut() {
+            w.write(&record)?;
+        }
+    }
+    if shard_rows > 0 {
+        close_shard(
+            &mut writer,
+            &temporary,
+            &data_dir,
+            shard_number,
+            shard_min,
+            shard_max,
+            shard_rows,
+            &mut shards,
+            &mut index_rows,
+            shard_number,
+        )?;
+    }
+    let _ = &temporary;
+
+    report.shards = shards.len();
+    report.pages = index_rows.len() as u64;
+
+    // The index wants every page, which means holding every title.
+    index_rows.sort_by(|a, b| a.title.cmp(&b.title));
+    report.index_rows = index_rows.len() as u64;
+    let index_path = index_dir.join("index.parquet");
+    report.index_bytes = write_index(&index_path, &index_rows, &shards, options)?;
+    report.bytes = shards.iter().map(|s| s.bytes).sum();
+
+    let manifest = Manifest {
+        format_version: 1,
+        pages: report.pages,
+        shards,
+        index: IndexEntry {
+            file: "index/index.parquet".to_string(),
+            rows: report.index_rows,
+            bytes: report.index_bytes,
+        },
+        license: "CC BY-SA 4.0".to_string(),
+        source: options.source.clone(),
+        dump_date: options.dump_date.clone(),
+    };
+    std::fs::write(
+        out.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+
+    Ok(report)
+}
+
+/// Close the shard being written and give it its name.
+#[allow(clippy::too_many_arguments)]
+fn close_shard(
+    writer: &mut Option<ArrowWriter<BufWriter<File>>>,
+    temporary: &Path,
+    data_dir: &Path,
+    number: u32,
+    min_id: i32,
+    max_id: i32,
+    rows: usize,
+    shards: &mut Vec<ShardEntry>,
+    index_rows: &mut Vec<IndexRow>,
+    _index_shard: u32,
+) -> Result<()> {
+    let Some(w) = writer.take() else {
+        return Ok(());
+    };
+    w.close()?;
+    let name = format!("page_id_range={min_id:010}-{max_id:010}.parquet");
+    let path = data_dir.join(&name);
+    std::fs::rename(temporary, &path)?;
+    let bytes = std::fs::metadata(&path)?.len();
+    shards.push(ShardEntry {
+        file: format!("data/{name}"),
+        page_id_min: min_id,
+        page_id_max: max_id,
+        rows: rows as u64,
+        bytes,
+    });
+    let _ = number;
+    Ok(())
 }

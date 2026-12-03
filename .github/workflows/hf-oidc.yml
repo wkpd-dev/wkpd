@@ -43,6 +43,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: The runner itself
+        run: |
+          set -euo pipefail
+          echo "disk:"; df -h / /home 2>/dev/null | sed 's/^/  /'
+          echo "cpu: $(nproc) cores, $(free -g | awk '/^Mem:/{print $2}') GB of RAM"
+          echo "tools: $(command -v cargo || echo no cargo), $(command -v lbzip2 || echo no lbzip2), $(command -v zstd || echo no zstd)"
+
       - name: The client
         run: python3 -m pip install --quiet 'huggingface_hub>=1.19.0'
 
