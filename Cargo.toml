@@ -1,0 +1,35 @@
+[package]
+name = "wkpd"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/wkpd-dev/wkpd"
+description = "Wikipedia dumps as Parquet: convert, index and query them locally."
+readme = "README.md"
+keywords = ["parquet", "wikipedia", "duckdb", "cli"]
+categories = ["command-line-utilities", "encoding"]
+exclude = ["/.github", "/scripts"]
+
+[[bin]]
+name = "wkpd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+quick-xml = "0.38"
+bzip2 = "0.5"
+rayon = "1"
+sha1 = "0.10"
+parquet = { version = "60", features = ["arrow"] }
+arrow-array = "60"
+arrow-schema = "60"
+arrow-ipc = { version = "60", features = ["zstd"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
