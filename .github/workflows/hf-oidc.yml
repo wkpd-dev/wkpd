@@ -87,35 +87,40 @@ jobs:
               req = urllib.request.Request(url, headers={"User-Agent": "wkpd/0.1"})
               return json.load(urllib.request.urlopen(req, timeout=30))
 
-          # What does this account actually have? A Trusted Publisher lives on one
-          # repository, and the Hub has four kinds of repository — so look at all
-          # of them, and remember that a *private* one is invisible from here.
+          # Which account is it? The one named in the input first, then the names
+          # this project has been associated with.
+          owners = [owner] + [o for o in ("alantao", "wkpd-dev", "edwinjhlee", "ljh", "ljh-sh") if o != owner]
+
           candidates = []
-          for kind in ("models", "datasets", "spaces"):
+          for who in owners:
+              print(f"--- {who} ---")
               try:
-                  repos = get(f"https://huggingface.co/api/{kind}?author={owner}&limit=100")
-                  ids = [r["id"] for r in repos]
-                  print(f"{kind} owned by {owner}: {len(ids)}")
-                  for i in ids:
-                      print(f"  {kind}/{i}")
-                  candidates += [f"{kind}/{i}" for i in ids]
+                  profile = get(f"https://huggingface.co/api/users/{who}/overview")
+                  print(f"  profile: {profile.get('name')} ({profile.get('type')}), fullname {profile.get('fullname')!r}")
               except Exception as exc:
-                  print(f"could not list the {kind} of {owner}: {type(exc).__name__}: {exc}")
+                  print(f"  no such account: {type(exc).__name__}: {exc}")
+                  continue
 
-          try:
-              profile = get(f"https://huggingface.co/api/users/{owner}/overview")
-              print(f"profile: {profile.get('name')} ({profile.get('type')}), fullname {profile.get('fullname')!r}")
-          except Exception as exc:
-              print(f"could not read the profile of {owner}: {type(exc).__name__}: {exc}")
+              # A Trusted Publisher lives on one repository, and the Hub has four
+              # kinds of repository — so look at all of them. A *private* one is
+              # invisible from here, which is why the names below are tried too.
+              for kind in ("models", "datasets", "spaces"):
+                  try:
+                      repos = get(f"https://huggingface.co/api/{kind}?author={who}&limit=100")
+                      ids = [r["id"] for r in repos]
+                      print(f"  {kind}: {len(ids)}")
+                      for i in ids:
+                          print(f"    {kind}/{i}")
+                      candidates += [f"{kind}/{i}" for i in ids]
+                  except Exception as exc:
+                      print(f"  could not list the {kind}: {type(exc).__name__}: {exc}")
 
-          # The account-level CI/CD identity is another place a publisher can live;
-          # it is addressed by the bare username.
-          candidates.append(owner)
+              # The account-level CI/CD identity is another place a publisher can
+              # live; it is addressed by the bare username.
+              candidates.append(who)
 
-          # And the names this project intends to use, so a publisher that is
-          # already on one of them is found even if the repository is private.
-          for name in ("wkp-en", "wkp-zh", "wkp-ja", "wkp-de", "wkp-fr", "wkp-ru", "wkp-es", "wkp-it", "wkp-pt", "wkp-ar"):
-              candidates.append(f"datasets/{owner}/{name}")
+              for name in ("wkp-en", "wkp-zh", "wkp-ja", "wkp-de", "wkp-fr", "wkp-ru", "wkp-es", "wkp-it", "wkp-pt", "wkp-ar"):
+                  candidates.append(f"datasets/{who}/{name}")
 
           if wanted:
               candidates = [wanted] + [c for c in candidates if c != wanted]
