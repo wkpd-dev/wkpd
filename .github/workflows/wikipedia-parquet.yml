@@ -42,7 +42,7 @@ permissions:
   contents: read
 
 concurrency:
-  # Two runs of the same language at once would race for the same repository.
+  # Two runs at once would race for the same repository.
   group: wikipedia-${{ inputs.lang || 'every-language' }}
   cancel-in-progress: false
 
@@ -57,14 +57,15 @@ jobs:
       matrix:
         lang: ${{ fromJSON(inputs.lang != '' && format('["{0}"]', inputs.lang) || '["en","zh","ja","de","fr","ru","es","it","pt","ar"]') }}
     env:
-      # The Hub account the datasets live under. A repository variable, so that
-      # the account can be changed without touching the workflow.
-      HF_OWNER: ${{ vars.HF_OWNER || 'alantao' }}
-      HF_REPO: wkp-${{ matrix.lang }}
+      # The Hub organisation the dataset lives under. A repository variable, so
+      # that it can be changed without touching the workflow.
+      HF_OWNER: ${{ vars.HF_OWNER || 'wkpd-dev' }}
+      HF_REPO: wkpd
+      HF_LANG: ${{ matrix.lang }}
       # This is what makes the exchange work: the resource the short-lived
       # token is for. Every step that talks to the Hub needs it, because the
       # client mints a fresh token when it sees it.
-      HF_OIDC_RESOURCE: datasets/${{ vars.HF_OWNER || 'alantao' }}/wkp-${{ matrix.lang }}
+      HF_OIDC_RESOURCE: datasets/${{ vars.HF_OWNER || 'wkpd-dev' }}/wkpd
     steps:
       - uses: actions/checkout@v4
 
@@ -120,10 +121,39 @@ jobs:
       - name: The client
         run: python3 -m pip install --quiet 'huggingface_hub[hf_xet]>=1.19.0'
 
+      - name: The upload
+        # Every language goes into its own directory of the one dataset
+        # repository, which is also the shape the Hub's own loader expects of a
+        # dataset with several configurations.
+        #
+        # The languages are converted in parallel and upload at the same time,
+        # and the Hub refuses two commits to one repository at once. So the
+        # upload is tried again: the other language will have finished by then.
+        run: |
+          set -euo pipefail
+          uploaded=false
+          for attempt in 1 2 3 4 5; do
+            if hf upload "${{ env.HF_OWNER }}/${{ env.HF_REPO }}" out "${{ matrix.lang }}" \
+                 --repo-type=dataset \
+                 --commit-message "Wikipedia ${{ matrix.lang }}, $(jq -r .date dump.json)"; then
+              uploaded=true
+              break
+            fi
+            echo "the upload did not go through (attempt ${attempt})"
+            sleep 60
+          done
+          if [ "$uploaded" != true ]; then
+            echo "the upload failed five times"
+            exit 1
+          fi
+
       - name: The old files
-        # Only the latest snapshot is kept, so a shard that is no longer
-        # produced has to go: the number of pages changes from month to month,
-        # and the page id ranges with them.
+        # Only the latest snapshot of this language is kept, so a shard that is
+        # no longer produced has to go: the number of pages changes from month
+        # to month, and the page id ranges with them.
+        #
+        # Only this language's own directory is touched. The other languages
+        # are in the same repository, and they are not ours to delete.
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -131,6 +161,7 @@ jobs:
           from pathlib import Path
           from huggingface_hub import HfApi
 
+          lang = os.environ["HF_LANG"]
           repo = f"{os.environ['HF_OWNER']}/{os.environ['HF_REPO']}"
           api = HfApi()
           try:
@@ -144,8 +175,8 @@ jobs:
               That is almost always one of two things:
 
                 * the dataset repository does not exist yet. Create it at
-                  https://huggingface.co/new-dataset, under the account {owner},
-                  and make it public.
+                  https://huggingface.co/new-dataset, under the organisation
+                  {owner}, and make it public.
                 * the Trusted Publisher is not set on it. Open
                   https://huggingface.co/{owner}/{os.environ['HF_REPO']}/settings
                   and add one: provider GitHub Actions, repository wkpd-dev/wkpd,
@@ -155,25 +186,22 @@ jobs:
               """
               )
               raise SystemExit(1)
+
           local = {
-              str(path.relative_to("out"))
+              f"{lang}/{path.relative_to('out')}"
               for path in Path("out").rglob("*")
               if path.is_file()
           }
           # Dotfiles are the Hub's own bookkeeping and are left alone.
-          stale = sorted(f for f in remote - local if not f.startswith("."))
+          stale = sorted(
+              f for f in remote
+              if f.startswith(f"{lang}/") and f not in local and not f.startswith(".")
+          )
           for name in stale:
               print(f"removing {name}")
               api.delete_file(name, repo, repo_type="dataset")
           print(f"{len(remote)} files on the Hub, {len(local)} here, {len(stale)} to remove")
           PY
-
-      - name: The upload
-        run: |
-          set -euo pipefail
-          hf upload "${{ env.HF_OWNER }}/${{ env.HF_REPO }}" out . \
-            --repo-type=dataset \
-            --commit-message "Wikipedia ${{ matrix.lang }}, $(jq -r .date dump.json)"
 
       - name: What was published
         run: |
@@ -183,3 +211,69 @@ jobs:
             echo "- $(jq '.shards | length' out/manifest.json) shards"
             echo "- $(du -sh out | cut -f1) of Parquet"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  card:
+    name: The card for the whole dataset
+    # One dataset, several languages, one card that says so. It is written
+    # after the languages are in, because it says what is in them.
+    needs: convert
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HF_OWNER: ${{ vars.HF_OWNER || 'wkpd-dev' }}
+      HF_REPO: wkpd
+      HF_OIDC_RESOURCE: datasets/${{ vars.HF_OWNER || 'wkpd-dev' }}/wkpd
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The client
+        run: python3 -m pip install --quiet 'huggingface_hub[hf_xet]>=1.19.0'
+
+      - name: The card
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from huggingface_hub import HfApi
+
+          repo = f"{os.environ['HF_OWNER']}/{os.environ['HF_REPO']}"
+          api = HfApi()
+          files = api.list_repo_files(repo, repo_type="dataset")
+
+          languages = sorted(
+              {f.split("/")[0] for f in files if "/" in f and not f.startswith(".")}
+          )
+          rows = []
+          for lang in languages:
+              manifest = api.hf_hub_download(
+                  f"{repo}/{lang}/manifest.json", repo_type="dataset"
+              )
+              with open(manifest) as handle:
+                  data = json.load(handle)
+              size = sum(shard["bytes"] for shard in data["shards"])
+              rows.append(
+                  f"| {lang} | {data['pages']:,} | {len(data['shards'])} | "
+                  f"{size / 1e9:.1f} GB | {data['dump_date']} |"
+              )
+
+          with open("docs/dataset-card.md") as handle:
+              template = handle.read()
+          card = template.replace("{rows}", chr(10).join(rows))
+          with open("README.md", "w") as handle:
+              handle.write(card)
+          print(card)
+          PY
+
+      - name: The upload
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if hf upload "${{ env.HF_OWNER }}/${{ env.HF_REPO }}" README.md README.md \
+                 --repo-type=dataset \
+                 --commit-message "The card for the whole dataset"; then
+              break
+            fi
+            echo "the upload did not go through (attempt ${attempt})"
+            sleep 60
+          done
