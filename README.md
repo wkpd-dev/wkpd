@@ -85,12 +85,11 @@ one pass and never holds the text anywhere but in the shard being written.
 ## Publishing: the one-time setup
 
 The workflow pushes with the Hub's *Trusted Publishers*, so no key is stored
-anywhere. It does need one thing set up on the Hub, once per dataset
-repository:
+anywhere. It does need one thing set up on the Hub, once:
 
-1. Create the dataset repository, e.g. `wkp-en` under your Hub account, and
-   make it public.
-2. Open `https://huggingface.co/<account>/wkp-en/settings` and add a
+1. Create the dataset repository `wkpd-dev/wkpd` under the `wkpd-dev`
+   organisation, and make it public.
+2. Open `https://huggingface.co/wkpd-dev/wkpd/settings` and add a
    **Trusted Publisher**:
    - **Provider**: GitHub Actions
    - **Claims**:
@@ -101,8 +100,22 @@ repository:
 Then run `.github/workflows/hf-oidc.yml` by hand. It prints what GitHub says
 about the job and what the Hub says back, and never prints a token.
 
-The Hub account the datasets live under is a repository variable,
+The Hub organisation the dataset lives under is a repository variable,
 `HF_OWNER`, so it can be changed without touching the workflow.
+
+## One dataset, several languages
+
+Every language is a directory of the one repository — `en/`, `zh/` — which is
+the shape the Hub's loader expects of a dataset with several configurations:
+
+```python
+from datasets import load_dataset
+
+english = load_dataset("wkpd-dev/wkpd", "en")
+```
+
+Each language brings its own shards, its own index, its own manifest and its
+own card, so one language can be replaced without touching the others.
 
 ## The licence
 
