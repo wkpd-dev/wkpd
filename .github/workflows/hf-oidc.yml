@@ -23,7 +23,7 @@ on:
       owner:
         description: 'The Hugging Face account or organization that owns the datasets.'
         required: false
-        default: alantao
+        default: wkpd-dev
       resource:
         description: 'The Hub resource to ask for, e.g. datasets/alantao/wkp-en. Empty means "try them all".'
         required: false
@@ -96,7 +96,7 @@ jobs:
 
           # Which account is it? The one named in the input first, then the names
           # this project has been associated with.
-          owners = [owner] + [o for o in ("alantao", "wkpd-dev", "edwinjhlee", "ljh", "ljh-sh") if o != owner]
+          owners = [owner] + [o for o in ("wkpd-dev", "edwinjhlee", "alantao") if o != owner]
 
           candidates = []
           for who in owners:
