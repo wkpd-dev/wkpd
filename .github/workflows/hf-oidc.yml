@@ -94,40 +94,38 @@ jobs:
               req = urllib.request.Request(url, headers={"User-Agent": "wkpd/0.1"})
               return json.load(urllib.request.urlopen(req, timeout=30))
 
-          # Which account is it? The one named in the input first, then the names
-          # this project has been associated with.
-          owners = [owner] + [o for o in ("wkpd-dev", "edwinjhlee", "alantao") if o != owner]
-
-          candidates = []
-          for who in owners:
-              print(f"--- {who} ---")
+          # An organization is not a user, and the Hub answers the two
+          # questions with two different endpoints.
+          for kind in ("organizations", "users"):
               try:
-                  profile = get(f"https://huggingface.co/api/users/{who}/overview")
-                  print(f"  profile: {profile.get('name')} ({profile.get('type')}), fullname {profile.get('fullname')!r}")
+                  profile = get(f"https://huggingface.co/api/{kind}/{owner}/overview")
+                  print(f"{kind}: {profile.get('name')} ({profile.get('type')}), fullname {profile.get('fullname')!r}")
+                  break
               except Exception as exc:
-                  print(f"  no such account: {type(exc).__name__}: {exc}")
-                  continue
+                  print(f"not a {kind[:-1]}: {type(exc).__name__}: {exc}")
 
-              # A Trusted Publisher lives on one repository, and the Hub has four
-              # kinds of repository — so look at all of them. A *private* one is
-              # invisible from here, which is why the names below are tried too.
-              for kind in ("models", "datasets", "spaces"):
-                  try:
-                      repos = get(f"https://huggingface.co/api/{kind}?author={who}&limit=100")
-                      ids = [r["id"] for r in repos]
-                      print(f"  {kind}: {len(ids)}")
-                      for i in ids:
-                          print(f"    {kind}/{i}")
-                      candidates += [f"{kind}/{i}" for i in ids]
-                  except Exception as exc:
-                      print(f"  could not list the {kind}: {type(exc).__name__}: {exc}")
+          # A Trusted Publisher lives on one repository, and the Hub has four
+          # kinds of repository — so look at all of them. A *private* one is
+          # invisible from here, which is why the names below are tried too.
+          candidates = []
+          for kind in ("models", "datasets", "spaces"):
+              try:
+                  repos = get(f"https://huggingface.co/api/{kind}?author={owner}&limit=100")
+                  ids = [r["id"] for r in repos]
+                  print(f"{kind}: {len(ids)}")
+                  for i in ids:
+                      print(f"  {kind}/{i}")
+                  candidates += [f"{kind}/{i}" for i in ids]
+              except Exception as exc:
+                  print(f"could not list the {kind}: {type(exc).__name__}: {exc}")
 
-              # The account-level CI/CD identity is another place a publisher can
-              # live; it is addressed by the bare username.
-              candidates.append(who)
+          # The account-level CI/CD identity is another place a publisher can
+          # live; it is addressed by the bare username.
+          candidates.append(owner)
 
-              for name in ("wkp-en", "wkp-zh", "wkp-ja", "wkp-de", "wkp-fr", "wkp-ru", "wkp-es", "wkp-it", "wkp-pt", "wkp-ar"):
-                  candidates.append(f"datasets/{who}/{name}")
+          # And the names this project might use.
+          for name in ("wkpd", "wkp-en", "wkp-zh", "wkp-ja", "wkp-de", "wkp-fr", "wkp-ru", "wkp-es", "wkp-it", "wkp-pt", "wkp-ar"):
+              candidates.append(f"datasets/{owner}/{name}")
 
           if wanted:
               candidates = [wanted] + [c for c in candidates if c != wanted]
