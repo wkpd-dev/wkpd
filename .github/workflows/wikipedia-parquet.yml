@@ -247,7 +247,9 @@ jobs:
           rows = []
           for lang in languages:
               manifest = api.hf_hub_download(
-                  f"{repo}/{lang}/manifest.json", repo_type="dataset"
+                  repo_id=repo,
+                  filename=f"{lang}/manifest.json",
+                  repo_type="dataset",
               )
               with open(manifest) as handle:
                   data = json.load(handle)
