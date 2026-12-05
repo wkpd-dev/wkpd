@@ -106,6 +106,72 @@ jobs:
               print(f"    columns: {list(features) if features else 'not read yet'}")
           PY
 
+      - name: Can a publisher be made through the API
+        # The documented API for trusted publishers is for service accounts,
+        # which are an Enterprise thing. This asks the Hub directly whether a
+        # repository's own publisher can be made the same way, and cleans up
+        # after itself if it can.
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import urllib.error
+          import urllib.request
+          from huggingface_hub._oidc import oidc_login
+
+          repo = "wkpd-dev/wkpd"
+          token = oidc_login(resource=f"datasets/{repo}")["access_token"]
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Content-Type": "application/json",
+          }
+
+          payload = {
+              "provider": "github-actions",
+              "repository": "wkpd-dev/wkpd",
+              "branch": "main",
+              "workflow": "wikipedia-parquet.yml",
+          }
+
+          endpoints = [
+              f"/api/datasets/{repo}/trusted-publishers",
+              f"/api/datasets/{repo}/settings/trusted-publishers",
+              f"/api/datasets/{repo}/settings",
+          ]
+          for path in endpoints:
+              request = urllib.request.Request(
+                  f"https://huggingface.co{path}",
+                  data=json.dumps(payload).encode(),
+                  headers=headers,
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      body = response.read().decode()[:300]
+                      print(f"POST {path} -> {response.status}")
+                      print(f"    {body}")
+                      # If it worked, take it back off again.
+                      try:
+                          created = json.loads(body)
+                          identifier = created.get("id") or created.get("publisherId")
+                          if identifier:
+                              urllib.request.urlopen(
+                                  urllib.request.Request(
+                                      f"https://huggingface.co{path}/{identifier}",
+                                      headers=headers, method="DELETE",
+                                  ),
+                                  timeout=30,
+                              )
+                              print(f"    (removed {identifier} again)")
+                      except Exception as exc:
+                          print(f"    (could not remove it: {exc})")
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode()[:200]
+                  print(f"POST {path} -> {exc.code}: {' '.join(detail.split())}")
+              except Exception as exc:
+                  print(f"POST {path} -> {type(exc).__name__}: {exc}")
+          PY
+
       - name: What the Hub says back
         env:
           HF_OWNER: ${{ inputs.owner }}
