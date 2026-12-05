@@ -50,10 +50,17 @@ LANGUAGES = ["en", "zh"]
 # fields: the id token says `iss` and `iss`'s claims, and the publisher says
 # the same thing in the same words.
 ISSUER = "https://token.actions.githubusercontent.com"
+
+# The claims are not plain strings. A claim says what the value must be, and
+# the Hub's own publisher on the other repository is written like this:
+#
+#     "repository": {"kind": "eq", "value": "wkpd-dev/wkpd"}
+#
+# Sending the bare string is what the Hub answers with "Invalid input".
 CLAIMS = {
-    "repository": "wkpd-dev/wkpd",
-    "branch": "main",
-    "workflow": "wikipedia-parquet.yml",
+    "repository": {"kind": "eq", "value": "wkpd-dev/wkpd"},
+    "branch": {"kind": "eq", "value": "main"},
+    "workflow": {"kind": "eq", "value": "wikipedia-parquet.yml"},
 }
 
 ENDPOINT = "https://huggingface.co"
@@ -116,7 +123,7 @@ def main():
     print()
 
     for language in languages:
-        repo = f"{owner}/wkp-{language}"
+        repo = f"{owner}/wkpd-{language}"
         print(f"--- {repo} ---")
 
         # 1. 仓库在不在。名字不对就改名 —— 改名会把 Trusted Publisher
