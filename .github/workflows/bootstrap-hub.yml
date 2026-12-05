@@ -115,14 +115,7 @@ jobs:
                       print(f"    {' '.join(body.split())[:300]}")
                       # Do not leave it behind.
                       try:
-                          urllib.request.urlopen(
-                              urllib.request.Request(
-                                  "https://huggingface.co/api/datasets/wkpd-dev/wkp-probe",
-                                  headers={"Authorization": f"Bearer {token}"},
-                                  method="DELETE",
-                              ),
-                              timeout=30,
-                          )
+                          api.delete_repo("wkpd-dev/wkp-probe", repo_type="dataset")
                           print("    (removed it again)")
                       except Exception as exc:
                           print(f"    (could not remove it: {exc})")

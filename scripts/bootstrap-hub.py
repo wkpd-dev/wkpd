@@ -106,11 +106,8 @@ def main():
     print(f"owner  : {owner}")
     # What this account is in the organisation. Creating a repository under a
     # namespace needs the *member's* role there, not a permission on the token.
-    orgs = who.get("orgs") or {}
-    if owner in orgs:
-        print(f"role in {owner}: {orgs[owner].get('roleInOrg')}")
-    else:
-        print(f"role in {owner}: not a member")
+    orgs = [o.get("name") for o in (who.get("orgs") or [])]
+    print(f"organisations : {', '.join(orgs) if orgs else 'none'}")
     print()
 
     for language in languages:
@@ -126,13 +123,29 @@ def main():
                 print("  would create the repository")
             else:
                 try:
-                    api.create_repo(
-                        repo_id=repo,
-                        repo_type="dataset",
-                        private=False,
-                        exist_ok=True,
+                    # The raw call, not `HfApi.create_repo`: the client got a
+                    # 403 from the Hub for the same payload that this sends
+                    # and answers with 200. The publisher it is looking for is
+                    # per repository, so the repository has to exist first.
+                    status, info = call(
+                        token,
+                        "POST",
+                        "/api/repos/create",
+                        {
+                            "name": f"wkp-{language}",
+                            "organization": owner,
+                            "type": "dataset",
+                            "private": False,
+                        },
                     )
-                    print("  created the repository")
+                    if status in (200, 201):
+                        print("  created the repository")
+                    elif status == 409:
+                        print("  the repository is already there")
+                    else:
+                        print(f"  could not create it: {status} {info}")
+                        failures += 1
+                        continue
                 except Exception as exc:
                     print(f"  could not create it: {type(exc).__name__}: {exc}")
                     print(
