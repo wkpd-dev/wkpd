@@ -14,6 +14,7 @@
 //! re-parse of the dump.
 
 mod build;
+mod links;
 mod dump;
 mod parse;
 mod schema;

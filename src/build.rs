@@ -31,7 +31,7 @@ use parquet::file::serialized_reader::SerializedFileReader;
 use parquet::schema::types::ColumnPath;
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{index_schema, page_schema, PageBuilder};
+use crate::schema::{index_schema, links_schema, page_schema, LinksBuilder, PageBuilder};
 
 /// How to write.
 #[derive(Debug, Clone)]
@@ -128,8 +128,10 @@ pub fn build(cache: &Path, out: &Path, options: &WriteOptions) -> Result<BuildRe
 
     let data_dir = out.join("data");
     let index_dir = out.join("index");
+    let links_dir = out.join("links");
     std::fs::create_dir_all(&data_dir)?;
     std::fs::create_dir_all(&index_dir)?;
+    std::fs::create_dir_all(&links_dir)?;
 
     let properties = writer_properties(options)?;
     let mut report = BuildReport::default();
@@ -160,6 +162,7 @@ pub fn build(cache: &Path, out: &Path, options: &WriteOptions) -> Result<BuildRe
                 let entry = write_shard(
                     &mut shard,
                     &data_dir,
+                    &links_dir,
                     shard_number,
                     shard_min,
                     shard_max,
@@ -191,6 +194,7 @@ pub fn build(cache: &Path, out: &Path, options: &WriteOptions) -> Result<BuildRe
         let entry = write_shard(
             &mut shard,
             &data_dir,
+            &links_dir,
             shard_number,
             shard_min,
             shard_max,
@@ -278,9 +282,59 @@ fn collect_index(batch: &RecordBatch, shard: u32, out: &mut Vec<IndexRow>) -> Re
     Ok(())
 }
 
+/// The edges of a batch of pages.
+fn links_of_batch(batch: &RecordBatch) -> Vec<(i32, String)> {
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow_array::Int32Array>()
+        .expect("page_id is an int32");
+    let texts = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<arrow_array::StringArray>()
+        .expect("text is a string");
+    let mut out = Vec::new();
+    for row in 0..batch.num_rows() {
+        let mut targets = crate::links::extract(texts.value(row));
+        // The same link twice in one page is one edge.
+        targets.sort_unstable();
+        targets.dedup();
+        for target in targets {
+            out.push((ids.value(row), target));
+        }
+    }
+    out
+}
+
+/// Write the edges of a shard, next to the shard they came from.
+fn write_links(
+    edges: &[(i32, String)],
+    links_dir: &Path,
+    name: &str,
+    properties: &WriterProperties,
+) -> Result<u64> {
+    let mut builder = LinksBuilder::new();
+    for (from, target) in edges {
+        builder.push(*from, target);
+    }
+    let batch = builder.finish();
+    let path = links_dir.join(name);
+    let file = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+    let mut writer = ArrowWriter::try_new(
+        BufWriter::with_capacity(1 << 20, file),
+        links_schema(),
+        Some(properties.clone()),
+    )?;
+    writer.write(&batch)?;
+    writer.close()?;
+    Ok(std::fs::metadata(&path)?.len())
+}
+
 fn write_shard(
     batches: &mut Vec<RecordBatch>,
     data_dir: &Path,
+    links_dir: &Path,
     number: u32,
     min_id: i32,
     max_id: i32,
@@ -296,11 +350,16 @@ fn write_shard(
         page_schema(),
         Some(properties.clone()),
     )?;
+    let mut edges: Vec<(i32, String)> = Vec::new();
     for batch in batches.drain(..) {
         collect_index(&batch, number, index_rows)?;
+        edges.extend(links_of_batch(&batch));
         writer.write(&batch)?;
     }
     writer.close()?;
+
+    // The edges of this shard, in a file of the same name.
+    write_links(&edges, links_dir, &name, properties)?;
 
     let bytes = std::fs::metadata(&path)?.len();
     Ok(ShardEntry {

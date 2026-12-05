@@ -49,6 +49,54 @@ jobs:
       - name: The client
         run: python3 -m pip install --quiet 'huggingface_hub>=1.19.0'
 
+      - name: What this token can do
+        # The organisation says this account is not a member, and the account
+        # says it is the administrator. Those cannot both be right, so ask the
+        # Hub what the token is actually allowed to do.
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          from huggingface_hub import HfApi
+
+          token = os.environ["HF_TOKEN"]
+          api = HfApi(token=token)
+          who = api.whoami()
+          print("whoami:", json.dumps(who, indent=2)[:900])
+          print()
+
+          # Can it create a repository in its own namespace?
+          try:
+              api.create_repo("edwinjhlee/wkpd-probe", repo_type="dataset",
+                              private=True, exist_ok=True)
+              print("create in its own namespace: YES")
+              api.delete_repo("edwinjhlee/wkpd-probe", repo_type="dataset")
+              print("  (and removed it again)")
+          except Exception as exc:
+              print("create in its own namespace: NO —", " ".join(str(exc).split())[:300])
+          print()
+
+          # And what does the Hub say about the organisation?
+          for path in ("/api/organizations/wkpd-dev/overview",
+                       "/api/organizations/wkpd-dev/members"):
+              request = urllib.request.Request(
+                  f"https://huggingface.co{path}",
+                  headers={"Authorization": f"Bearer {token}"},
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      body = response.read().decode()
+                      print(f"GET {path} -> {response.status}: {' '.join(body.split())[:400]}")
+              except urllib.error.HTTPError as exc:
+                  print(f"GET {path} -> {exc.code}: {' '.join(exc.read().decode().split())[:250]}")
+              except Exception as exc:
+                  print(f"GET {path} -> {type(exc).__name__}: {exc}")
+          PY
+
       - name: Set the Hub up
         run: |
           set -euo pipefail

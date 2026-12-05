@@ -37,6 +37,18 @@ pub fn page_schema() -> SchemaRef {
     ]))
 }
 
+/// The edges: which page links to which title.
+///
+/// The target is a title and not a page id, because the page it points at may
+/// not exist — and because the index is what turns a title into a page id.
+/// Resolving them is a join, and a join over a sorted index is cheap.
+pub fn links_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("from_page_id", DataType::Int32, false),
+        Field::new("target_title", DataType::Utf8, false),
+    ]))
+}
+
 /// The index: how a title finds its page, and the shard the page lives in.
 ///
 /// Sorted by title, because that is what makes a lookup a range scan instead of
@@ -189,5 +201,56 @@ impl IndexBuilder {
             ],
         )
         .expect("the index schema matches what the builders make")
+    }
+}
+
+/// Accumulates edges.
+pub struct LinksBuilder {
+    schema: SchemaRef,
+    from_page_id: Int32Builder,
+    target_title: StringBuilder,
+    len: usize,
+}
+
+impl Default for LinksBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinksBuilder {
+    pub fn new() -> Self {
+        Self {
+            schema: links_schema(),
+            from_page_id: Int32Builder::new(),
+            target_title: StringBuilder::new(),
+            len: 0,
+        }
+    }
+
+    pub fn push(&mut self, from_page_id: i32, target_title: &str) {
+        self.from_page_id.append_value(from_page_id);
+        self.target_title.append_value(target_title);
+        self.len += 1;
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn finish(&mut self) -> RecordBatch {
+        self.len = 0;
+        RecordBatch::try_new(
+            self.schema.clone(),
+            vec![
+                Arc::new(self.from_page_id.finish()) as ArrayRef,
+                Arc::new(self.target_title.finish()) as ArrayRef,
+            ],
+        )
+        .expect("the links schema matches what the builders make")
     }
 }
