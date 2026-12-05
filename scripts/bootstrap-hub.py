@@ -119,12 +119,30 @@ def main():
         repo = f"{owner}/wkp-{language}"
         print(f"--- {repo} ---")
 
-        # 1. 仓库在不在。
+        # 1. 仓库在不在。名字不对就改名 —— 改名会把 Trusted Publisher
+        #    一起带过去（它是仓的设置），所以先改名比先建省事。
         try:
             api.repo_info(repo_id=repo, repo_type="dataset")
             print("  the repository is there")
         except RepositoryNotFoundError:
-            if options.dry_run:
+            older = f"{owner}/wkp-{language}"
+            try:
+                api.repo_info(repo_id=older, repo_type="dataset")
+            except RepositoryNotFoundError:
+                older = None
+
+            if older is not None:
+                if options.dry_run:
+                    print(f"  would rename {older} to {repo}")
+                else:
+                    try:
+                        api.move_repo(older, repo, repo_type="dataset")
+                        print(f"  renamed {older} to {repo}")
+                    except Exception as exc:
+                        print(f"  could not rename {older}: {type(exc).__name__}: {exc}")
+                        failures += 1
+                        continue
+            elif options.dry_run:
                 print("  would create the repository")
             else:
                 try:
@@ -137,7 +155,7 @@ def main():
                         "POST",
                         "/api/repos/create",
                         {
-                            "name": f"wkp-{language}",
+                            "name": f"wkpd-{language}",
                             "organization": owner,
                             "type": "dataset",
                             "private": False,

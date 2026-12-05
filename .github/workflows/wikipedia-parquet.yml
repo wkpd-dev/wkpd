@@ -68,12 +68,12 @@ jobs:
       # The Hub organisation the dataset lives under. A repository variable, so
       # that it can be changed without touching the workflow.
       HF_OWNER: ${{ vars.HF_OWNER || 'wkpd-dev' }}
-      HF_REPO: wkp-${{ matrix.lang }}
+      HF_REPO: wkpd-${{ matrix.lang }}
       # This is what makes the exchange work: the resource the short-lived
       # token is for. Every step that talks to the Hub needs it, because the
       # client mints a fresh token when it sees it — which is what lets a run
       # that takes an hour keep going.
-      HF_OIDC_RESOURCE: datasets/${{ vars.HF_OWNER || 'wkpd-dev' }}/wkp-${{ matrix.lang }}
+      HF_OIDC_RESOURCE: datasets/${{ vars.HF_OWNER || 'wkpd-dev' }}/wkpd-${{ matrix.lang }}
     steps:
       - uses: actions/checkout@v4
 
