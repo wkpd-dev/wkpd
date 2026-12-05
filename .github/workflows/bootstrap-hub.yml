@@ -92,10 +92,14 @@ jobs:
 
           # The ways there are to ask for a repository.
           attempts = [
-              ("/api/repos/create", {"name": "wkp-en", "organization": "wkpd-dev",
+              ("/api/repos/create", {"name": "wkp-probe", "organization": "wkpd-dev",
                                      "type": "dataset", "private": False}),
-              ("/api/repos/create", {"name": "wkp-en", "organization": "wkpd-dev"}),
-              ("/api/datasets/create", {"name": "wkp-en", "organization": "wkpd-dev"}),
+              ("/api/repos/create", {"name": "wkp-probe", "organization": "wkpd-dev",
+                                     "type": "dataset", "visibility": "public"}),
+              ("/api/repos/create", {"name": "wkp-probe", "organization": "wkpd-dev",
+                                     "visibility": "public"}),
+              ("/api/repos/create", {"name": "wkp-probe", "organization": "wkpd-dev",
+                                     "type": "dataset"}),
           ]
           for path, payload in attempts:
               request = urllib.request.Request(
@@ -113,7 +117,7 @@ jobs:
                       try:
                           urllib.request.urlopen(
                               urllib.request.Request(
-                                  "https://huggingface.co/api/datasets/wkpd-dev/wkp-en",
+                                  "https://huggingface.co/api/datasets/wkpd-dev/wkp-probe",
                                   headers={"Authorization": f"Bearer {token}"},
                                   method="DELETE",
                               ),
