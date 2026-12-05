@@ -48,6 +48,7 @@ pub fn index_schema() -> SchemaRef {
         Field::new("page_id", DataType::Int32, false),
         Field::new("ns", DataType::Int32, false),
         Field::new("is_redirect", DataType::Boolean, false),
+        Field::new("redirect_title", DataType::Utf8, false),
         Field::new("range_file", DataType::Utf8, false),
     ]))
 }

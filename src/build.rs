@@ -115,6 +115,7 @@ struct IndexRow {
     page_id: i32,
     ns: i32,
     is_redirect: bool,
+    redirect_title: String,
     shard: u32,
 }
 
@@ -259,11 +260,18 @@ fn collect_index(batch: &RecordBatch, shard: u32, out: &mut Vec<IndexRow>) -> Re
 
     out.reserve(batch.num_rows());
     for row in 0..batch.num_rows() {
+        let redirect_title = batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .expect("redirect_title is a string")
+            .value(row);
         out.push(IndexRow {
             title: titles.value(row).to_string(),
             page_id: page_ids.value(row),
             ns: namespaces.value(row),
             is_redirect: redirects.value(row),
+            redirect_title: redirect_title.to_string(),
             shard,
         });
     }
@@ -316,6 +324,7 @@ fn write_index(
     let mut page_id = Int32Builder::new();
     let mut ns = Int32Builder::new();
     let mut is_redirect = BooleanBuilder::new();
+    let mut redirect_title = StringBuilder::new();
     let mut range_file = StringBuilder::new();
 
     for row in rows {
@@ -323,6 +332,7 @@ fn write_index(
         page_id.append_value(row.page_id);
         ns.append_value(row.ns);
         is_redirect.append_value(row.is_redirect);
+        redirect_title.append_value(&row.redirect_title);
         range_file.append_value(&shards[row.shard as usize].file);
     }
 
@@ -333,6 +343,7 @@ fn write_index(
             std::sync::Arc::new(page_id.finish()) as arrow_array::ArrayRef,
             std::sync::Arc::new(ns.finish()) as arrow_array::ArrayRef,
             std::sync::Arc::new(is_redirect.finish()) as arrow_array::ArrayRef,
+            std::sync::Arc::new(redirect_title.finish()) as arrow_array::ArrayRef,
             std::sync::Arc::new(range_file.finish()) as arrow_array::ArrayRef,
         ],
     )?;
@@ -773,6 +784,7 @@ pub fn convert(
                 page_id: page.page_id,
                 ns: page.ns,
                 is_redirect: page.is_redirect,
+                redirect_title: page.redirect_title.clone(),
                 shard: shard_number,
             });
 
