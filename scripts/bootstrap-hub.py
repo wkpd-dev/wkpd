@@ -188,6 +188,16 @@ def main():
             print(f"  added a publisher: {identifier}")
         else:
             print(f"  could not add a publisher: {status} {info}")
+            print(
+                f"\n  Do it in the browser instead — it is a minute, and the\n"
+                f"  endpoint is not in the documentation:\n"
+                f"    https://huggingface.co/{repo}/settings\n"
+                f"  Trusted Publishers -> Add\n"
+                f"    Provider : GitHub Actions\n"
+                f"    repository : {CLAIMS['repository']}\n"
+                f"    branch    : {CLAIMS['branch']}\n"
+                f"    workflow  : {CLAIMS['workflow']}"
+            )
             failures += 1
 
     if failures:
