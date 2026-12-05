@@ -282,6 +282,15 @@ fn collect_index(batch: &RecordBatch, shard: u32, out: &mut Vec<IndexRow>) -> Re
     Ok(())
 }
 
+/// The edges of one page.
+fn page_edges(page_id: i32, text: &str) -> Vec<(i32, String)> {
+    let mut targets = crate::links::extract(text);
+    // The same link twice in one page is one edge.
+    targets.sort_unstable();
+    targets.dedup();
+    targets.into_iter().map(|target| (page_id, target)).collect()
+}
+
 /// The edges of a batch of pages.
 fn links_of_batch(batch: &RecordBatch) -> Vec<(i32, String)> {
     let ids = batch
@@ -296,13 +305,7 @@ fn links_of_batch(batch: &RecordBatch) -> Vec<(i32, String)> {
         .expect("text is a string");
     let mut out = Vec::new();
     for row in 0..batch.num_rows() {
-        let mut targets = crate::links::extract(texts.value(row));
-        // The same link twice in one page is one edge.
-        targets.sort_unstable();
-        targets.dedup();
-        for target in targets {
-            out.push((ids.value(row), target));
-        }
+        out.extend(page_edges(ids.value(row), texts.value(row)));
     }
     out
 }
@@ -781,8 +784,10 @@ pub fn convert(
 ) -> Result<BuildReport> {
     let data_dir = out.join("data");
     let index_dir = out.join("index");
+    let links_dir = out.join("links");
     std::fs::create_dir_all(&data_dir)?;
     std::fs::create_dir_all(&index_dir)?;
+    std::fs::create_dir_all(&links_dir)?;
 
     let properties = writer_properties(options)?;
     let mut report = BuildReport::default();
@@ -791,6 +796,7 @@ pub fn convert(
 
     let mut shard_number = 0u32;
     let mut builder = PageBuilder::new();
+    let mut edges: Vec<(i32, String)> = Vec::new();
     let mut writer: Option<ArrowWriter<BufWriter<File>>> = None;
     let mut shard_rows = 0usize;
     let mut shard_min = i32::MAX;
@@ -811,6 +817,7 @@ pub fn convert(
                     &mut writer,
                     &temporary,
                     &data_dir,
+                    &links_dir,
                     shard_number,
                     shard_min,
                     shard_max,
@@ -818,11 +825,14 @@ pub fn convert(
                     &mut shards,
                     &mut index_rows,
                     shard_number,
+                    &edges,
+                    &properties,
                 )?;
                 shard_number += 1;
                 shard_rows = 0;
                 shard_min = i32::MAX;
                 shard_max = i32::MIN;
+                edges.clear();
             }
 
             if writer.is_none() {
@@ -846,6 +856,7 @@ pub fn convert(
                 redirect_title: page.redirect_title.clone(),
                 shard: shard_number,
             });
+            edges.extend(page_edges(page.page_id, &page.text));
 
             builder.push(&page);
             if builder.len() >= 65_536 {
@@ -865,6 +876,7 @@ pub fn convert(
             &mut writer,
             &temporary,
             &data_dir,
+            &links_dir,
             shard_number,
             shard_min,
             shard_max,
@@ -872,6 +884,8 @@ pub fn convert(
             &mut shards,
             &mut index_rows,
             shard_number,
+            &edges,
+            &properties,
         )?;
     }
     let _ = &temporary;
@@ -913,6 +927,7 @@ fn close_shard(
     writer: &mut Option<ArrowWriter<BufWriter<File>>>,
     temporary: &Path,
     data_dir: &Path,
+    links_dir: &Path,
     number: u32,
     min_id: i32,
     max_id: i32,
@@ -920,6 +935,8 @@ fn close_shard(
     shards: &mut Vec<ShardEntry>,
     index_rows: &mut Vec<IndexRow>,
     _index_shard: u32,
+    edges: &[(i32, String)],
+    properties: &WriterProperties,
 ) -> Result<()> {
     let Some(w) = writer.take() else {
         return Ok(());
@@ -928,6 +945,8 @@ fn close_shard(
     let name = format!("page_id_range={min_id:010}-{max_id:010}.parquet");
     let path = data_dir.join(&name);
     std::fs::rename(temporary, &path)?;
+    // The edges of this shard, in a file of the same name.
+    write_links(edges, links_dir, &name, properties)?;
     let bytes = std::fs::metadata(&path)?.len();
     shards.push(ShardEntry {
         file: format!("data/{name}"),
