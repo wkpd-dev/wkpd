@@ -1,0 +1,79 @@
+# Set the Hub up: the dataset repositories, and the Trusted Publisher on each.
+#
+# **Why this is a workflow and not a script somebody runs.** The Hub is not
+# reachable from the machine this project is developed on — the requests take
+# minutes rather than milliseconds — and the runner is a few hundred
+# milliseconds away. So the bootstrap happens here.
+#
+# **Which token it uses, and which the pipeline uses.** The bootstrap needs a
+# token that can create repositories and manage publishers. An OIDC token
+# cannot: the exchange only mints a token for a repository that *already* has
+# a publisher, and the Hub does not let an exchanged token manage publishers.
+# So this workflow uses the `HF_TOKEN` secret, and the monthly pipeline uses
+# OIDC and no secret at all. The secret is never in the pipeline.
+#
+# **It changes things on the Hub.** Run it with `--dry-run` first and read
+# what it says it would do.
+name: The Hub, set up
+
+on:
+  workflow_dispatch:
+    inputs:
+      lang:
+        description: 'Which languages to set up, comma separated. Empty means en and zh.'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Only say what would be done.'
+        required: false
+        default: 'true'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bootstrap-hub
+  cancel-in-progress: true
+
+jobs:
+  bootstrap:
+    name: Create the repositories and the publishers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_OWNER: ${{ vars.HF_OWNER || 'wkpd-dev' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The client
+        run: python3 -m pip install --quiet 'huggingface_hub>=1.19.0'
+
+      - name: Set the Hub up
+        run: |
+          set -euo pipefail
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::HF_TOKEN is not set"
+            exit 1
+          fi
+          languages=()
+          if [ -n "${{ inputs.lang }}" ]; then
+            IFS=',' read -ra parts <<< "${{ inputs.lang }}"
+            for part in "${parts[@]}"; do
+              [ -n "$part" ] && languages+=(--lang "$part")
+            done
+          fi
+          args=()
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python3 scripts/bootstrap-hub.py "${languages[@]}" "${args[@]}"
+
+      - name: What was done
+        if: ${{ inputs.dry_run != 'true' }}
+        run: |
+          set -euo pipefail
+          {
+            echo "- the repositories and their Trusted Publishers are set up"
+            echo "- the monthly pipeline needs nothing but OIDC from here on"
+          } >> "$GITHUB_STEP_SUMMARY"
