@@ -36,6 +36,10 @@ on:
         description: 'The zstd level to write with. Higher is smaller and slower.'
         required: false
         default: '9'
+      card_only:
+        description: 'Only write the card for the whole dataset, using what is already published.'
+        required: false
+        default: 'false'
 
 permissions:
   id-token: write
@@ -49,6 +53,7 @@ concurrency:
 jobs:
   convert:
     name: Convert ${{ matrix.lang }}
+    if: inputs.card_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
@@ -217,6 +222,10 @@ jobs:
     # One dataset, several languages, one card that says so. It is written
     # after the languages are in, because it says what is in them.
     needs: convert
+    # The card is written from what is on the Hub, so it is worth writing even
+    # when a conversion failed — and it is the whole job when only the card is
+    # being written.
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -245,6 +254,7 @@ jobs:
               {f.split("/")[0] for f in files if "/" in f and not f.startswith(".")}
           )
           rows = []
+          configs = []
           for lang in languages:
               manifest = api.hf_hub_download(
                   repo_id=repo,
@@ -258,10 +268,18 @@ jobs:
                   f"| {lang} | {data['pages']:,} | {len(data['shards'])} | "
                   f"{size / 1e9:.1f} GB | {data['dump_date']} |"
               )
+              configs.append(
+                  f"  - config_name: {lang}\n    data_files:\n      - {lang}/data/*.parquet"
+              )
 
           with open("docs/dataset-card.md") as handle:
               template = handle.read()
+          # The configs have to be declared. Without them the loader guesses,
+          # and what it guesses is every Parquet file it can find — the index
+          # included, which has a different shape and would be merged into the
+          # pages.
           card = template.replace("{rows}", chr(10).join(rows))
+          card = card.replace("{configs}", "configs:\n" + chr(10).join(configs) + "\n")
           with open("README.md", "w") as handle:
               handle.write(card)
           print(card)

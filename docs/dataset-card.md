@@ -7,7 +7,7 @@ task_categories:
 pretty_name: Wikipedia
 format:
   - parquet
----
+{configs}---
 
 # Wikipedia
 
