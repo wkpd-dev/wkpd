@@ -44,7 +44,12 @@ from huggingface_hub.utils import get_token
 # 起步只做中英双语 —— 这两个跑通了，其余八个是重复。
 LANGUAGES = ["en", "zh"]
 
-# Trusted Publisher 的 claims —— 必须和 GitHub 发的 id token 对得上。
+# Trusted Publisher —— 必须和 GitHub 发的 id token 对得上。
+#
+# The Hub wants the *issuer* and the *claims*, not the provider and the
+# fields: the id token says `iss` and `iss`'s claims, and the publisher says
+# the same thing in the same words.
+ISSUER = "https://token.actions.githubusercontent.com"
 CLAIMS = {
     "repository": "wkpd-dev/wkpd",
     "branch": "main",
@@ -172,9 +177,9 @@ def main():
                 print(f"    {one.get('id')}: {one.get('claims') or one.get('subject')}")
             continue
 
-        payload = {"provider": "github-actions", **CLAIMS}
+        payload = {"issuerUrl": ISSUER, "claims": CLAIMS}
         if options.dry_run:
-            print(f"  would add a publisher with {CLAIMS}")
+            print(f"  would add a publisher: {ISSUER} {CLAIMS}")
             continue
 
         status, info = call(token, "POST", path, payload)
