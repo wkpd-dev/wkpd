@@ -125,6 +125,44 @@ jobs:
       - name: The client
         run: python3 -m pip install --quiet 'huggingface_hub[hf_xet]>=1.19.0'
 
+      - name: The repository
+        # Before the upload, so that a repository that is not there is a
+        # sentence rather than a stack trace.
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+
+          owner = os.environ["HF_OWNER"]
+          name = os.environ["HF_REPO"]
+          repo = f"{owner}/{name}"
+          try:
+              files = HfApi().list_repo_files(repo, repo_type="dataset")
+          except Exception as exc:
+              print(
+                  f"""
+              The Hub would not talk to us about {repo}.
+
+              That is almost always one of two things:
+
+                * the dataset repository does not exist yet. Create it at
+                  https://huggingface.co/new-dataset, under the organisation
+                  {owner}, and make it public. It is called {name} — one
+                  repository per language, because the licence is a property of
+                  the edition.
+                * the Trusted Publisher is not set on it. Open
+                  https://huggingface.co/{owner}/{name}/settings and add one:
+                  provider GitHub Actions, repository wkpd-dev/wkpd, branch main,
+                  workflow wikipedia-parquet.yml.
+
+              The error was: {exc}
+              """
+              )
+              raise SystemExit(1)
+          print(f"{repo}: {len(files)} files")
+          PY
+
       - name: The upload
         # Each language has a repository of its own, so nothing here can
         # collide with another language: they are not even the same
@@ -162,33 +200,6 @@ jobs:
           from huggingface_hub import HfApi
 
           lang = os.environ["HF_LANG"]
-          repo = f"{os.environ['HF_OWNER']}/{os.environ['HF_REPO']}"
-          api = HfApi()
-          try:
-              remote = set(api.list_repo_files(repo, repo_type="dataset"))
-          except Exception as exc:
-              owner = os.environ["HF_OWNER"]
-              print(
-                  f"""
-              The Hub would not talk to us about {repo}.
-
-              That is almost always one of two things:
-
-                * the dataset repository does not exist yet. Create it at
-                  https://huggingface.co/new-dataset, under the organisation
-                  {owner}, and make it public. It is called
-                  {os.environ['HF_REPO']} — one repository per language,
-                  because the licence is a property of the edition.
-                * the Trusted Publisher is not set on it. Open
-                  https://huggingface.co/{owner}/{os.environ['HF_REPO']}/settings
-                  and add one: provider GitHub Actions, repository wkpd-dev/wkpd,
-                  branch main, workflow wikipedia-parquet.yml.
-
-              The error was: {exc}
-              """
-              )
-              raise SystemExit(1)
-
           local = {
               str(path.relative_to("out"))
               for path in Path("out").rglob("*")
