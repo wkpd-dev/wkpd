@@ -2,26 +2,32 @@
 """建好 Hub 上的仓库和 Trusted Publisher —— 一次性的引导，之后流水线走 OIDC。
 
 **为什么要有这个脚本。** 每种语言一个仓库（许可证是「版本」的属性，一个仓只有一个
-许可证字段），而 Trusted Publisher 是**按仓库**配的 —— 十种语言就是十次。
+许可证字段），而 Trusted Publisher 是**按仓库**配的。
 
-**能不能用 OIDC 自己引导自己？不能。** 实测（`hf-oidc.yml` 那个探针）：
+**能不能用 OIDC 自己引导自己？不能。** 实测（`.github/workflows/hf-oidc.yml` 那个探针）：
 
-- 交换的 `resource` 必须是一个**已经配了 publisher** 的仓库 —— 鸡生蛋。
-- 组织名不能当 resource（`invalid_grant: User 'wkpd-dev' not found`）；
-  账号级的 CI/CD identity 即使配了也是**只读**的。
-- 用已有仓的 OIDC token 去给别人建仓、加 publisher → 403 / 401。
+| 试的路 | 结果 |
+| --- | --- |
+| 交换的 resource 是组织名 | `invalid_grant: User 'wkpd-dev' not found` |
+| 交换的 resource 是账号 | `No trusted publisher configured for user '…'` |
+| 用已有仓的 OIDC token 建别的仓（`POST /api/repos/create`） | **401** |
+| 用已有仓的 OIDC token 给别的仓加 publisher | **401** |
 
-**所以引导要的是一个用户 token，不是流水线的那个。** 它只在引导时跑一次，
-token 从环境变量读，**不进仓库、不进日志、不进流水线**。跑完之后，流水线自己
-用 OIDC 换 token，一个 key 都不需要存。
+原因有三层：交换的 resource 必须是一个**已经配了 publisher** 的仓库（鸡生蛋）；
+组织名不能当 resource，而账号级的 CI/CD identity 即使配了也是**只读**的；
+换来的 token 是**系统身份**，Hub 不让它管理 publisher。
 
-用法：
+**所以引导要的是一个用户 token。** 而用户 token 不必是"复制粘贴过来的 PAT"：
+`hf auth login` 从浏览器登录，token 存在**自己的机器上**，不进仓库、不进日志、
+不进流水线。跑完之后，流水线自己用 OIDC 换 token，一个 key 都不需要存。
 
-    HF_TOKEN=hf_xxx HF_OWNER=wkpd-dev python3 scripts/bootstrap-hub.py --dry-run
-    HF_TOKEN=hf_xxx HF_OWNER=wkpd-dev python3 scripts/bootstrap-hub.py
+**怎么跑：**
 
-**⚠️ 这个脚本会改动 Hub 上的东西**：建仓、加 publisher。加过的不会重复加
-（先查再建）。publisher 里的 claims 指向本仓库的月度流水线。
+    uvx hf auth login                                   # 浏览器登录，token 存在本地
+    uv run --with huggingface_hub python3 scripts/bootstrap-hub.py --dry-run
+    uv run --with huggingface_hub python3 scripts/bootstrap-hub.py
+
+**⚠️ 这个脚本会改动 Hub 上的东西**：建仓、加 publisher。加过的不会重复加（先查再建）。
 """
 
 import argparse
@@ -33,9 +39,10 @@ import urllib.request
 
 from huggingface_hub import HfApi
 from huggingface_hub.errors import RepositoryNotFoundError
+from huggingface_hub.utils import get_token
 
-# 十种起步语言。仓库名是 wkp-{lang}。
-LANGUAGES = ["en", "zh", "ja", "de", "fr", "ru", "es", "it", "pt", "ar"]
+# 起步只做中英双语 —— 这两个跑通了，其余八个是重复。
+LANGUAGES = ["en", "zh"]
 
 # Trusted Publisher 的 claims —— 必须和 GitHub 发的 id token 对得上。
 CLAIMS = {
@@ -79,15 +86,24 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="只看要做什么，不改任何东西")
     options = parser.parse_args()
 
-    token = os.environ.get("HF_TOKEN", "").strip()
     owner = os.environ.get("HF_OWNER", "wkpd-dev").strip()
+    # 优先用环境变量里的 token；没有就用本地存着的那个（`hf auth login` 存的）。
+    token = os.environ.get("HF_TOKEN", "").strip() or get_token()
     if not token:
-        print("HF_TOKEN 没有设 —— 这个脚本要一个用户 token。", file=sys.stderr)
+        print(
+            "没有 token。先跑 `hf auth login`（浏览器登录，token 存在本地），\n"
+            "或者设 HF_TOKEN。",
+            file=sys.stderr,
+        )
         return 1
 
     api = HfApi(token=token)
     languages = options.lang or LANGUAGES
     failures = 0
+
+    print(f"account: {api.whoami()['name']}")
+    print(f"owner  : {owner}")
+    print()
 
     for language in languages:
         repo = f"{owner}/wkp-{language}"

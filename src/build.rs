@@ -38,6 +38,9 @@ use crate::schema::{index_schema, page_schema, PageBuilder};
 pub struct WriteOptions {
     pub shard_pages: usize,
     pub row_group_rows: usize,
+    /// The index has its own row group size, and it is not the same as the
+    /// data's.
+    pub index_row_group_rows: usize,
     /// Where the dump came from, for the manifest.
     pub source: String,
     /// The date of the dump, for the manifest.
@@ -55,6 +58,7 @@ impl Default for WriteOptions {
         Self {
             shard_pages: 200_000,
             row_group_rows: 10_000,
+            index_row_group_rows: 10_000,
             source: String::new(),
             dump_date: String::new(),
             compression: "zstd".to_string(),
@@ -333,7 +337,9 @@ fn write_index(
         ],
     )?;
 
-    let properties = writer_properties(options)?;
+    let mut index_options = options.clone();
+    index_options.row_group_rows = options.index_row_group_rows;
+    let properties = writer_properties(&index_options)?;
     let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut writer = ArrowWriter::try_new(
         BufWriter::with_capacity(1 << 20, file),

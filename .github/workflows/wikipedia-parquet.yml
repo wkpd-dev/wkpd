@@ -55,7 +55,9 @@ jobs:
       # One language failing should not stop the others.
       fail-fast: false
       matrix:
-        lang: ${{ fromJSON(inputs.lang != '' && format('["{0}"]', inputs.lang) || '["en","zh","ja","de","fr","ru","es","it","pt","ar"]') }}
+        # Chinese and English to begin with — the two that are wanted first.
+        # The rest is the same shape and can be added here.
+        lang: ${{ fromJSON(inputs.lang != '' && format('["{0}"]', inputs.lang) || '["en","zh"]') }}
     env:
       # The Hub organisation the dataset lives under. A repository variable, so
       # that it can be changed without touching the workflow.
@@ -111,6 +113,7 @@ jobs:
             --out out \
             --shard-pages 200000 \
             --row-group-rows 1000 \
+            --index-row-group-rows 10000 \
             --compression zstd \
             --compression-level "${{ inputs.compression_level || '9' }}" \
             --source "$(jq -r .source dump.json)" \

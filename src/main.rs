@@ -57,9 +57,12 @@ enum Command {
         /// How many pages go in one shard.
         #[arg(long, default_value_t = 200_000)]
         shard_pages: usize,
-        /// How many rows go in one row group.
-        #[arg(long, default_value_t = 10_000)]
+        /// How many rows go in one row group of the pages.
+        #[arg(long, default_value_t = 1_000)]
         row_group_rows: usize,
+        /// How many rows go in one row group of the index.
+        #[arg(long, default_value_t = 10_000)]
+        index_row_group_rows: usize,
         /// The codec for the pages column.
         #[arg(long, default_value = "zstd")]
         compression: String,
@@ -85,9 +88,12 @@ enum Command {
         /// How many pages go in one shard.
         #[arg(long, default_value_t = 200_000)]
         shard_pages: usize,
-        /// How many rows go in one row group.
-        #[arg(long, default_value_t = 10_000)]
+        /// How many rows go in one row group of the pages.
+        #[arg(long, default_value_t = 1_000)]
         row_group_rows: usize,
+        /// How many rows go in one row group of the index.
+        #[arg(long, default_value_t = 10_000)]
+        index_row_group_rows: usize,
         /// The codec for the pages column.
         #[arg(long, default_value = "zstd")]
         compression: String,
@@ -206,6 +212,7 @@ fn main() -> Result<()> {
             out,
             shard_pages,
             row_group_rows,
+            index_row_group_rows,
             compression,
             compression_level,
             source,
@@ -214,6 +221,7 @@ fn main() -> Result<()> {
             let options = build::WriteOptions {
                 shard_pages,
                 row_group_rows,
+                index_row_group_rows,
                 compression: compression.clone(),
                 compression_level,
                 source,
@@ -247,6 +255,7 @@ fn main() -> Result<()> {
             out,
             shard_pages,
             row_group_rows,
+            index_row_group_rows,
             compression,
             compression_level,
             verify,
@@ -256,6 +265,7 @@ fn main() -> Result<()> {
             let options = build::WriteOptions {
                 shard_pages,
                 row_group_rows,
+                index_row_group_rows,
                 compression,
                 compression_level,
                 source,
