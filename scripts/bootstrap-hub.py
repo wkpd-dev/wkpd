@@ -101,8 +101,16 @@ def main():
     languages = options.lang or LANGUAGES
     failures = 0
 
-    print(f"account: {api.whoami()['name']}")
+    who = api.whoami()
+    print(f"account: {who['name']}")
     print(f"owner  : {owner}")
+    # What this account is in the organisation. Creating a repository under a
+    # namespace needs the *member's* role there, not a permission on the token.
+    orgs = who.get("orgs") or {}
+    if owner in orgs:
+        print(f"role in {owner}: {orgs[owner].get('roleInOrg')}")
+    else:
+        print(f"role in {owner}: not a member")
     print()
 
     for language in languages:
@@ -127,6 +135,12 @@ def main():
                     print("  created the repository")
                 except Exception as exc:
                     print(f"  could not create it: {type(exc).__name__}: {exc}")
+                    print(
+                        f"  creating a repository under {owner} needs the Write role in\n"
+                        f"  that organisation, not a permission on the token. Add\n"
+                        f"  {who['name']} to {owner} with the Write role, or create\n"
+                        f"  {repo} by hand and run this again."
+                    )
                     failures += 1
                     continue
         except Exception as exc:
