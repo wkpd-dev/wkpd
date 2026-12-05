@@ -297,6 +297,74 @@ jobs:
                 "branch": "main", "workflow": "wikipedia-parquet.yml"})
           PY
 
+      - name: Whether the exchange can make a repository
+        # The endpoint that makes a repository is `POST /api/repos/create` — the
+        # one that answers "cannot POST /api/datasets" is not it. So this asks
+        # the real question: can a token that came from an exchange make a
+        # repository? If it can, the bootstrap needs no key at all for that
+        # half of the work.
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import urllib.error
+          import urllib.request
+          from huggingface_hub._oidc import oidc_login
+
+          token = oidc_login(resource="datasets/wkpd-dev/wkpd")["access_token"]
+          headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+          for name in ("wkpd-probe", "wkp-zh"):
+              payload = {"name": name, "organization": "wkpd-dev", "private": False}
+              request = urllib.request.Request(
+                  "https://huggingface.co/api/repos/create",
+                  data=json.dumps(payload).encode(),
+                  headers=headers,
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      body = response.read().decode()[:300]
+                      print(f"POST /api/repos/create {name} -> {response.status}: {' '.join(body.split())}")
+                      # Take it back off again, so that nothing is left behind.
+                      try:
+                          urllib.request.urlopen(
+                              urllib.request.Request(
+                                  f"https://huggingface.co/api/datasets/wkpd-dev/{name}",
+                                  headers=headers, method="DELETE",
+                              ),
+                              timeout=60,
+                          )
+                          print(f"    (removed {name} again)")
+                      except Exception as exc:
+                          print(f"    (could not remove it: {exc})")
+              except urllib.error.HTTPError as exc:
+                  body = exc.read().decode()[:250]
+                  print(f"POST /api/repos/create {name} -> {exc.code}: {' '.join(body.split())}")
+              except Exception as exc:
+                  print(f"POST /api/repos/create {name} -> {type(exc).__name__}: {exc}")
+
+          # And whether the same token may then set up a publisher on what it made.
+          request = urllib.request.Request(
+              "https://huggingface.co/api/datasets/wkpd-dev/wkp-zh/settings/trusted-publishers",
+              data=json.dumps({
+                  "provider": "github-actions",
+                  "repository": "wkpd-dev/wkpd",
+                  "branch": "main",
+                  "workflow": "wikipedia-parquet.yml",
+              }).encode(),
+              headers=headers,
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  print(f"add a publisher -> {response.status}")
+          except urllib.error.HTTPError as exc:
+              print(f"add a publisher -> {exc.code}: {' '.join(exc.read().decode().split())[:200]}")
+          except Exception as exc:
+              print(f"add a publisher -> {type(exc).__name__}: {exc}")
+          PY
+
       - name: What the Hub says back
         env:
           HF_OWNER: ${{ inputs.owner }}
