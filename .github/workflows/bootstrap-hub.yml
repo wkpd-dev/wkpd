@@ -80,6 +80,55 @@ jobs:
               print("create in its own namespace: NO —", " ".join(str(exc).split())[:300])
           print()
 
+          # What the token itself is allowed to do.
+          request = urllib.request.Request(
+              "https://huggingface.co/api/whoami-v2",
+              headers={"Authorization": f"Bearer {token}"},
+          )
+          with urllib.request.urlopen(request, timeout=30) as response:
+              me = json.load(response)
+          print("the token's own permissions:", json.dumps(me.get("auth"), indent=2)[:900])
+          print()
+
+          # The ways there are to ask for a repository.
+          attempts = [
+              ("/api/repos/create", {"name": "wkp-en", "organization": "wkpd-dev",
+                                     "type": "dataset", "private": False}),
+              ("/api/repos/create", {"name": "wkp-en", "organization": "wkpd-dev"}),
+              ("/api/datasets/create", {"name": "wkp-en", "organization": "wkpd-dev"}),
+          ]
+          for path, payload in attempts:
+              request = urllib.request.Request(
+                  f"https://huggingface.co{path}",
+                  data=json.dumps(payload).encode(),
+                  headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      body = response.read().decode()
+                      print(f"POST {path} {payload} -> {response.status}")
+                      print(f"    {' '.join(body.split())[:300]}")
+                      # Do not leave it behind.
+                      try:
+                          urllib.request.urlopen(
+                              urllib.request.Request(
+                                  "https://huggingface.co/api/datasets/wkpd-dev/wkp-en",
+                                  headers={"Authorization": f"Bearer {token}"},
+                                  method="DELETE",
+                              ),
+                              timeout=30,
+                          )
+                          print("    (removed it again)")
+                      except Exception as exc:
+                          print(f"    (could not remove it: {exc})")
+              except urllib.error.HTTPError as exc:
+                  body = exc.read().decode()
+                  print(f"POST {path} -> {exc.code}: {' '.join(body.split())[:250]}")
+              except Exception as exc:
+                  print(f"POST {path} -> {type(exc).__name__}: {exc}")
+          print()
+
           # And what does the Hub say about the organisation?
           for path in ("/api/organizations/wkpd-dev/overview",
                        "/api/organizations/wkpd-dev/members"):
