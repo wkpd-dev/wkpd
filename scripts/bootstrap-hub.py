@@ -3,18 +3,22 @@
 
 **为什么要有这个脚本。** 每种语言一个仓库（许可证是「版本」的属性，一个仓只有一个
 许可证字段），而 Trusted Publisher 是**按仓库**配的 —— 十种语言就是十次。
-仓库本身可以用 API 建，publisher 也有 API，但**只有"别人给的" token 能用**：
-用 OIDC 换来的 token 是系统身份，Hub 不让它管理 publisher（文档原话：
-"Tokens obtained through an exchange can't add or remove trusted publishers"）。
 
-**所以这个脚本要的是一个用户 token，不是流水线的那个。** 它只在引导时跑一次，
+**能不能用 OIDC 自己引导自己？不能。** 实测（`hf-oidc.yml` 那个探针）：
+
+- 交换的 `resource` 必须是一个**已经配了 publisher** 的仓库 —— 鸡生蛋。
+- 组织名不能当 resource（`invalid_grant: User 'wkpd-dev' not found`）；
+  账号级的 CI/CD identity 即使配了也是**只读**的。
+- 用已有仓的 OIDC token 去给别人建仓、加 publisher → 403 / 401。
+
+**所以引导要的是一个用户 token，不是流水线的那个。** 它只在引导时跑一次，
 token 从环境变量读，**不进仓库、不进日志、不进流水线**。跑完之后，流水线自己
 用 OIDC 换 token，一个 key 都不需要存。
 
 用法：
 
+    HF_TOKEN=hf_xxx HF_OWNER=wkpd-dev python3 scripts/bootstrap-hub.py --dry-run
     HF_TOKEN=hf_xxx HF_OWNER=wkpd-dev python3 scripts/bootstrap-hub.py
-    HF_TOKEN=hf_xxx HF_OWNER=wkpd-dev python3 scripts/bootstrap-hub.py --lang zh
 
 **⚠️ 这个脚本会改动 Hub 上的东西**：建仓、加 publisher。加过的不会重复加
 （先查再建）。publisher 里的 claims 指向本仓库的月度流水线。
@@ -26,6 +30,9 @@ import os
 import sys
 import urllib.error
 import urllib.request
+
+from huggingface_hub import HfApi
+from huggingface_hub.errors import RepositoryNotFoundError
 
 # 十种起步语言。仓库名是 wkp-{lang}。
 LANGUAGES = ["en", "zh", "ja", "de", "fr", "ru", "es", "it", "pt", "ar"]
@@ -78,6 +85,7 @@ def main():
         print("HF_TOKEN 没有设 —— 这个脚本要一个用户 token。", file=sys.stderr)
         return 1
 
+    api = HfApi(token=token)
     languages = options.lang or LANGUAGES
     failures = 0
 
@@ -86,40 +94,34 @@ def main():
         print(f"--- {repo} ---")
 
         # 1. 仓库在不在。
-        status, info = call(token, "GET", f"/api/datasets/{repo}")
-        if status == 200:
+        try:
+            api.repo_info(repo_id=repo, repo_type="dataset")
             print("  the repository is there")
-        elif status in (401, 403):
-            print(f"  the token cannot see {repo}: {info}")
-            failures += 1
-            continue
-        else:
+        except RepositoryNotFoundError:
             if options.dry_run:
                 print("  would create the repository")
             else:
-                status, info = call(
-                    token,
-                    "POST",
-                    "/api/datasets",
-                    {"name": f"wkp-{language}", "organization": owner, "private": False},
-                )
-                if status in (200, 201):
+                try:
+                    api.create_repo(
+                        repo_id=repo,
+                        repo_type="dataset",
+                        private=False,
+                        exist_ok=True,
+                    )
                     print("  created the repository")
-                else:
-                    print(f"  could not create it: {status} {info}")
+                except Exception as exc:
+                    print(f"  could not create it: {type(exc).__name__}: {exc}")
                     failures += 1
                     continue
+        except Exception as exc:
+            print(f"  the token cannot see {repo}: {type(exc).__name__}: {exc}")
+            failures += 1
+            continue
 
         # 2. publisher 在不在。
         path = f"/api/datasets/{repo}/settings/trusted-publishers"
         status, info = call(token, "GET", path)
-        existing = []
-        if status == 200 and isinstance(info, list):
-            existing = info
-        elif status != 404:
-            print(f"  could not read the publishers: {status} {info}")
-            failures += 1
-            continue
+        existing = info if status == 200 and isinstance(info, list) else []
 
         if existing:
             print(f"  {len(existing)} publisher(s) already there")
@@ -134,7 +136,8 @@ def main():
 
         status, info = call(token, "POST", path, payload)
         if status in (200, 201):
-            print(f"  added a publisher: {info.get('id') if isinstance(info, dict) else info}")
+            identifier = info.get("id") if isinstance(info, dict) else info
+            print(f"  added a publisher: {identifier}")
         else:
             print(f"  could not add a publisher: {status} {info}")
             failures += 1
