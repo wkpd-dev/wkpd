@@ -18,6 +18,12 @@
 # being written while this runs, so the converter takes the newest dump that
 # is *finished*, and every page is checked against the length and the hash the
 # dump itself carries. A page that does not check out stops the run.
+#
+# **The disk.** The English dump does not fit on a runner together with its
+# cache and its output — sixty-six gigabytes against eighty-seven. So the
+# converter fetches the dump's split files one at a time and deletes each one
+# once it has been read, and each shard is uploaded the moment it is finished
+# and then deleted. The peak is one split file and one shard.
 name: The dump, to Parquet
 
 on:
@@ -42,7 +48,7 @@ permissions:
   contents: read
 
 concurrency:
-  # Two runs at once would race for the same repository.
+  # Two runs of the same language at once would race for the same repository.
   group: wikipedia-${{ inputs.lang || 'every-language' }}
   cancel-in-progress: false
 
@@ -62,68 +68,17 @@ jobs:
       # The Hub organisation the dataset lives under. A repository variable, so
       # that it can be changed without touching the workflow.
       HF_OWNER: ${{ vars.HF_OWNER || 'wkpd-dev' }}
-      # One repository per language, and the reason is the licence: a
-      # repository has one licence field, and the licence of an edition is a
-      # property of that edition. Two editions with different terms cannot
-      # honestly share one licence.
       HF_REPO: wkp-${{ matrix.lang }}
-      HF_LANG: ${{ matrix.lang }}
       # This is what makes the exchange work: the resource the short-lived
       # token is for. Every step that talks to the Hub needs it, because the
-      # client mints a fresh token when it sees it.
+      # client mints a fresh token when it sees it — which is what lets a run
+      # that takes an hour keep going.
       HF_OIDC_RESOURCE: datasets/${{ vars.HF_OWNER || 'wkpd-dev' }}/wkp-${{ matrix.lang }}
     steps:
       - uses: actions/checkout@v4
 
       - name: The converter
         run: cargo build --release
-
-      - name: The dump
-        run: |
-          set -euo pipefail
-          ./target/release/wkpd find --lang "${{ matrix.lang }}" > dump.json
-          cat dump.json | head -20
-          echo "---" >> "$GITHUB_STEP_SUMMARY"
-          echo "### ${{ matrix.lang }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          jq -r '"- dump of \(.date)\n- \(.files | length) files"' dump.json >> "$GITHUB_STEP_SUMMARY"
-
-      - name: The files
-        # Two at a time: Wikimedia rate-limits by address, and a run that
-        # gets limited fails on the last file it was fetching.
-        run: ./target/release/wkpd fetch --dump dump.json --out dumps --parallel 2
-
-      - name: The pages
-        # The verification is not optional: it is what turns "the converter
-        # ran" into "the converter ran correctly".
-        #
-        # The split files are read in parallel — they are independent
-        # documents — and the cache they become is what the shards are built
-        # from. Doing it this way rather than in one pass is the difference
-        # between four cores doing the work and one.
-        run: |
-          set -euo pipefail
-          ./target/release/wkpd parse --out cache --verify dumps/*.bz2
-
-      - name: The shards
-        run: |
-          set -euo pipefail
-          ./target/release/wkpd build \
-            --cache cache \
-            --out out \
-            --shard-pages 200000 \
-            --row-group-rows 1000 \
-            --index-row-group-rows 10000 \
-            --compression zstd \
-            --compression-level "${{ inputs.compression_level || '9' }}" \
-            --source "$(jq -r .source dump.json)" \
-            --dump-date "$(jq -r .date dump.json)"
-          # The dump and the cache are both large and neither is wanted
-          # afterwards.
-          rm -rf dumps cache
-
-      - name: The card
-        run: ./target/release/wkpd card --out out --lang "${{ matrix.lang }}"
 
       - name: The client
         run: python3 -m pip install --quiet 'huggingface_hub[hf_xet]>=1.19.0'
@@ -137,9 +92,7 @@ jobs:
           import os
           from huggingface_hub import HfApi
 
-          owner = os.environ["HF_OWNER"]
-          name = os.environ["HF_REPO"]
-          repo = f"{owner}/{name}"
+          repo = f"{os.environ['HF_OWNER']}/{os.environ['HF_REPO']}"
           try:
               files = HfApi().list_repo_files(repo, repo_type="dataset")
           except Exception as exc:
@@ -151,13 +104,13 @@ jobs:
 
                 * the dataset repository does not exist yet. Create it at
                   https://huggingface.co/new-dataset, under the organisation
-                  {owner}, and make it public. It is called {name} — one
-                  repository per language, because the licence is a property of
-                  the edition.
+                  {os.environ['HF_OWNER']}, and make it public. It is called
+                  {os.environ['HF_REPO']} — one repository per language,
+                  because the licence is a property of the edition.
                 * the Trusted Publisher is not set on it. Open
-                  https://huggingface.co/{owner}/{name}/settings and add one:
-                  provider GitHub Actions, repository wkpd-dev/wkpd, branch main,
-                  workflow wikipedia-parquet.yml.
+                  https://huggingface.co/{os.environ['HF_OWNER']}/{os.environ['HF_REPO']}/settings
+                  and add one: provider GitHub Actions, repository wkpd-dev/wkpd,
+                  branch main, workflow wikipedia-parquet.yml.
 
               The error was: {exc}
               """
@@ -166,54 +119,82 @@ jobs:
           print(f"{repo}: {len(files)} files")
           PY
 
-      - name: The upload
-        # Each language has a repository of its own, so nothing here can
-        # collide with another language: they are not even the same
-        # repository.
+      - name: The dump
         run: |
           set -euo pipefail
-          uploaded=false
-          for attempt in 1 2 3 4 5; do
-            if hf upload "${{ env.HF_OWNER }}/${{ env.HF_REPO }}" out . \
-                 --repo-type=dataset \
-                 --commit-message "Wikipedia ${{ matrix.lang }}, $(jq -r .date dump.json)"; then
-              uploaded=true
-              break
-            fi
-            echo "the upload did not go through (attempt ${attempt})"
-            sleep 60
-          done
-          if [ "$uploaded" != true ]; then
-            echo "the upload failed five times"
-            exit 1
-          fi
+          ./target/release/wkpd find --lang "${{ matrix.lang }}" > dump.json
+          echo "---" >> "$GITHUB_STEP_SUMMARY"
+          echo "### ${{ matrix.lang }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '"- dump of \(.date)\n- \(.files | length) files"' dump.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The pages and the shards
+        # The verification is not optional: it is what turns "the converter
+        # ran" into "the converter ran correctly".
+        #
+        # The converter fetches the split files one at a time and deletes
+        # each one once it has been read, and each shard is uploaded the moment
+        # it is finished and then deleted. So the disk holds one split file
+        # and one shard, not the whole dump.
+        run: |
+          set -euo pipefail
+          ./target/release/wkpd convert \
+            --dump dump.json \
+            --out out \
+            --verify \
+            --shard-pages 200000 \
+            --row-group-rows 1000 \
+            --index-row-group-rows 10000 \
+            --compression zstd \
+            --compression-level "${{ inputs.compression_level || '9' }}" \
+            --source "$(jq -r .source dump.json)" \
+            --dump-date "$(jq -r .date dump.json)" \
+            --upload-cmd "hf upload ${{ env.HF_OWNER }}/${{ env.HF_REPO }} --repo-type dataset"
+
+      - name: The card
+        run: ./target/release/wkpd card --out out --lang "${{ matrix.lang }}"
+
+      - name: The card, published
+        run: |
+          set -euo pipefail
+          hf upload "${{ env.HF_OWNER }}/${{ env.HF_REPO }}" out/README.md README.md \
+            --repo-type=dataset \
+            --commit-message "The card for ${{ matrix.lang }}"
 
       - name: The old files
         # Only the latest snapshot of this language is kept, so a shard that is
         # no longer produced has to go: the number of pages changes from month
         # to month, and the page id ranges with them.
         #
-        # The repository holds this language and nothing else, so everything
-        # that is not in this build is a shard of an older dump.
+        # The list of what this build produced is in its own manifest, which
+        # stayed on the disk.
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import json
           import os
           from pathlib import Path
           from huggingface_hub import HfApi
 
-          lang = os.environ["HF_LANG"]
-          local = {
-              str(path.relative_to("out"))
-              for path in Path("out").rglob("*")
-              if path.is_file()
-          }
-          # Dotfiles are the Hub's own bookkeeping and are left alone.
-          stale = sorted(f for f in remote if f not in local and not f.startswith("."))
+          lang = os.environ["HF_REPO"]
+          repo = f"{os.environ['HF_OWNER']}/{lang}"
+          manifest = json.loads(Path("out/manifest.json").read_text())
+
+          keep = {shard["file"] for shard in manifest["shards"]}
+          keep.add(manifest["index"]["file"])
+          keep.add("manifest.json")
+          keep.add("README.md")
+
+          api = HfApi()
+          remote = set(api.list_repo_files(repo, repo_type="dataset"))
+          stale = sorted(
+              name for name in remote
+              if name not in keep and not name.startswith(".")
+          )
           for name in stale:
               print(f"removing {name}")
               api.delete_file(name, repo, repo_type="dataset")
-          print(f"{len(remote)} files on the Hub, {len(local)} here, {len(stale)} to remove")
+          print(f"{len(remote)} files on the Hub, {len(keep)} in this build, {len(stale)} to remove")
           PY
 
       - name: What was published
@@ -222,5 +203,5 @@ jobs:
           {
             echo "- $(jq -r .pages out/manifest.json) pages"
             echo "- $(jq '.shards | length' out/manifest.json) shards"
-            echo "- $(du -sh out | cut -f1) of Parquet"
+            echo "- $(jq -r .dump_date out/manifest.json), dump"
           } >> "$GITHUB_STEP_SUMMARY"
