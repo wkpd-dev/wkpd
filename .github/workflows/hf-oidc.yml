@@ -235,6 +235,68 @@ jobs:
               print("no token that was handed to us, so that path was not tried")
           PY
 
+      - name: Whether the exchange can bootstrap itself
+        # Can a token that came from an exchange be used to set up the *next*
+        # exchange? That is the question: a repository's publisher has to
+        # exist before the exchange will mint a token for it, and adding one
+        # needs a token of some kind.
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import urllib.error
+          import urllib.request
+          from huggingface_hub._oidc import oidc_login
+
+          def show(label, method, path, token, payload=None):
+              headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+              request = urllib.request.Request(
+                  f"https://huggingface.co{path}",
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers=headers,
+                  method=method,
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      body = response.read().decode()[:200]
+                      print(f"{label} -> {response.status}: {' '.join(body.split())}")
+                      return response.status, body
+              except urllib.error.HTTPError as exc:
+                  body = exc.read().decode()[:200]
+                  print(f"{label} -> {exc.code}: {' '.join(body.split())}")
+                  return exc.code, body
+              except Exception as exc:
+                  print(f"{label} -> {type(exc).__name__}: {exc}")
+                  return 0, ""
+
+          # 1. The organisation as a resource — is there an identity for it?
+          for resource in ("wkpd-dev", "edwinjhlee"):
+              try:
+                  result = oidc_login(resource=resource)
+                  print(f"exchange {resource} -> OK, {len(result['access_token'])} characters")
+                  token = result["access_token"]
+              except Exception as exc:
+                  print(f"exchange {resource} -> {type(exc).__name__}: {' '.join(str(exc).split())[:200]}")
+                  token = None
+              if token:
+                  # What can it do?
+                  show(f"  read the org's datasets with it", "GET",
+                       "/api/datasets?author=wkpd-dev&limit=5", token)
+                  show(f"  create a dataset with it", "POST", "/api/datasets", token,
+                       {"name": "wkpd-probe", "organization": "wkpd-dev", "private": False})
+
+          # 2. The token we already have, for the repository we already have.
+          token = oidc_login(resource="datasets/wkpd-dev/wkpd")["access_token"]
+          print()
+          print("the token we already have, for wkpd-dev/wkpd:")
+          show("  create another dataset", "POST", "/api/datasets", token,
+               {"name": "wkpd-probe", "organization": "wkpd-dev", "private": False})
+          show("  add a publisher to another repository", "POST",
+               "/api/datasets/wkpd-dev/wkp-zh/settings/trusted-publishers", token,
+               {"provider": "github-actions", "repository": "wkpd-dev/wkpd",
+                "branch": "main", "workflow": "wikipedia-parquet.yml"})
+          PY
+
       - name: What the Hub says back
         env:
           HF_OWNER: ${{ inputs.owner }}
