@@ -77,6 +77,31 @@ jobs:
           print(json.dumps({k: claims.get(k) for k in interesting}, indent=2, sort_keys=True))
           PY
 
+      - name: What the Hub makes of the dataset
+        # The other half of the question: not "will the Hub take our token"
+        # but "will it read what we published". The configs in the card are
+        # what says which files are data, so they are worth checking.
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet datasets
+          python3 - <<'PY'
+          import datasets
+          from datasets import get_dataset_config_names, load_dataset_builder
+
+          repo = "wkpd-dev/wkpd"
+          names = get_dataset_config_names(repo)
+          print(f"configs: {names}")
+          for name in names:
+              builder = load_dataset_builder(repo, name)
+              files = builder.config.data_files
+              print(f"  {name}: {len(files)} data files")
+              for f in files[:3]:
+                  print(f"    {f}")
+              if len(files) > 3:
+                  print(f"    ... and {len(files) - 3} more")
+              print(f"    columns: {builder.info.features}")
+          PY
+
       - name: What the Hub says back
         env:
           HF_OWNER: ${{ inputs.owner }}
