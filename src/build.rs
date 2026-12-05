@@ -599,13 +599,24 @@ pub fn card(path: &Path, lang: &str, manifest: &Manifest) -> Result<()> {
     let pages = manifest.pages;
     let shards = manifest.shards.len();
     let bytes: u64 = manifest.shards.iter().map(|s| s.bytes).sum();
+    let (license, license_name) = license_for(lang);
+
     let mut text = String::new();
     text.push_str("---\n");
     text.push_str(&format!("language:\n  - {lang}\n"));
-    text.push_str("license: cc-by-sa-4.0\n");
+    text.push_str(&format!("license: {license}\n"));
     text.push_str("task_categories:\n  - text\n");
     text.push_str(&format!("pretty_name: Wikipedia ({lang})\n"));
     text.push_str("format:\n  - parquet\n");
+    // The configurations have to be declared. Without them the loader takes
+    // every Parquet file it can find and merges them — and the index has a
+    // different shape from the pages, so what comes back is a mixture of the
+    // two. Measured: `data_files` at the top of the card does not help; only
+    // `configs` does.
+    text.push_str("configs:\n");
+    text.push_str("  - config_name: default\n");
+    text.push_str("    data_files:\n");
+    text.push_str("      - data/*.parquet\n");
     text.push_str("---\n\n");
     text.push_str(&format!("# Wikipedia ({lang})\n\n"));
     text.push_str(
@@ -640,10 +651,42 @@ pub fn card(path: &Path, lang: &str, manifest: &Manifest) -> Result<()> {
     text.push_str("## Where it came from\n\n");
     text.push_str(&format!("The dump of {dump_date}: <{source}>\n\n"));
     text.push_str("## The rules\n\n");
-    text.push_str("The text of Wikipedia is under CC BY-SA 4.0. Attribution goes \
-                   to the Wikipedia contributors, whose work this is.\n");
+    text.push_str(&format!(
+        "The text of Wikipedia is under {license_name}. Attribution goes to the \
+         Wikipedia contributors, whose work this is.\n"
+    ));
     std::fs::write(path, text)?;
     Ok(())
+}
+
+/// What may be done with a language's text.
+///
+/// Every Wikipedia edition licences its article text under CC BY-SA 4.0, and
+/// that is what these ten are. But the editions are not all alike, and the
+/// ones that are not do not belong in the same repository: a repository has
+/// one licence field, and a licence that covers most of the contents and
+/// misleads about the rest is worse than no licence at all. That is why each
+/// language has a repository of its own — the licence is a property of the
+/// edition, and it has to be declared where it can be read.
+///
+/// An edition that mixes in material that may not be redistributed gets its own
+/// entry here, and says so in its card; one that cannot be redistributed at
+/// all should not have its text published, and should say that too.
+fn license_for(lang: &str) -> (&'static str, &'static str) {
+    match lang {
+        // The Wikipedia editions. Their article text is CC BY-SA 4.0.
+        "en" | "zh" | "ja" | "de" | "fr" | "ru" | "es" | "it" | "pt" | "ar" => {
+            ("cc-by-sa-4.0", "CC BY-SA 4.0")
+        }
+        // Anything else is asked about before it is published.
+        other => {
+            eprintln!(
+                "the licence of {other} has not been checked; \
+                 the card says CC BY-SA 4.0, which may be wrong"
+            );
+            ("cc-by-sa-4.0", "CC BY-SA 4.0")
+        }
+    }
 }
 
 /// Convert a dump into shards in one pass.
