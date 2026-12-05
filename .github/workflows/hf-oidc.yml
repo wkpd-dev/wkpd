@@ -93,13 +93,16 @@ jobs:
           print(f"configs: {names}")
           for name in names:
               builder = load_dataset_builder(repo, name)
-              files = builder.config.data_files
+              data_files = builder.config.data_files
+              files = []
+              for split in data_files.values():
+                  files.extend(split)
               print(f"  {name}: {len(files)} data files")
               for f in files[:3]:
                   print(f"    {f}")
               if len(files) > 3:
                   print(f"    ... and {len(files) - 3} more")
-              print(f"    columns: {builder.info.features}")
+              print(f"    columns: {list(builder.info.features)}")
           PY
 
       - name: What the Hub says back
