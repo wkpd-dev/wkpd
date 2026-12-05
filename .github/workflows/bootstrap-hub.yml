@@ -90,16 +90,47 @@ jobs:
           print("the token's own permissions:", json.dumps(me.get("auth"), indent=2)[:900])
           print()
 
+          # The shapes a publisher might take. The endpoint is not in the
+          # documentation, so try them.
+          issuer = "https://token.actions.githubusercontent.com"
+          shapes = {
+              "the claims as the documentation names them": {
+                  "repository": "wkpd-dev/wkpd", "branch": "main",
+                  "workflow": "wikipedia-parquet.yml"},
+              "the claims as lists": {
+                  "repository": ["wkpd-dev/wkpd"], "branch": ["main"],
+                  "workflow": ["wikipedia-parquet.yml"]},
+              "the claims as objects": {
+                  "repository": {"value": "wkpd-dev/wkpd"},
+                  "branch": {"value": "main"},
+                  "workflow": {"value": "wikipedia-parquet.yml"}},
+              "the claims the id token actually carries": {
+                  "repository": "wkpd-dev/wkpd", "ref": "refs/heads/main",
+                  "job_workflow_ref": "wkpd-dev/wkpd/.github/workflows/wikipedia-parquet.yml@refs/heads/main"},
+              "one claim at a time": {"repository": "wkpd-dev/wkpd"},
+          }
+          for name, claims in shapes.items():
+              payload = {"issuerUrl": issuer, "claims": claims}
+              request = urllib.request.Request(
+                  "https://huggingface.co/api/datasets/wkpd-dev/wkp-en/settings/trusted-publishers",
+                  data=json.dumps(payload).encode(),
+                  headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      print(f"POST {name} -> {response.status}: "
+                            f"{' '.join(response.read().decode().split())[:200]}")
+              except urllib.error.HTTPError as exc:
+                  print(f"POST {name} -> {exc.code}: "
+                        f"{' '.join(exc.read().decode().split())[:200]}")
+              except Exception as exc:
+                  print(f"POST {name} -> {type(exc).__name__}: {exc}")
+
           # The ways there are to ask for a repository.
           attempts = [
               ("/api/repos/create", {"name": "wkp-probe", "organization": "wkpd-dev",
                                      "type": "dataset", "private": False}),
-              ("/api/repos/create", {"name": "wkp-probe", "organization": "wkpd-dev",
-                                     "type": "dataset", "visibility": "public"}),
-              ("/api/repos/create", {"name": "wkp-probe", "organization": "wkpd-dev",
-                                     "visibility": "public"}),
-              ("/api/repos/create", {"name": "wkp-probe", "organization": "wkpd-dev",
-                                     "type": "dataset"}),
           ]
           for path, payload in attempts:
               request = urllib.request.Request(
