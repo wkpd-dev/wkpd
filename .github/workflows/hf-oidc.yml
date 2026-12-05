@@ -111,10 +111,16 @@ jobs:
         # which are an Enterprise thing. This asks the Hub directly whether a
         # repository's own publisher can be made the same way, and cleans up
         # after itself if it can.
+        env:
+          # A token that was handed to us, if there is one. The one that comes
+          # from the exchange cannot manage publishers; a token somebody gave
+          # us might be allowed to.
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import json
+          import os
           import urllib.error
           import urllib.request
           from huggingface_hub._oidc import oidc_login
@@ -170,6 +176,63 @@ jobs:
                   print(f"POST {path} -> {exc.code}: {' '.join(detail.split())}")
               except Exception as exc:
                   print(f"POST {path} -> {type(exc).__name__}: {exc}")
+
+          # And what a read says about the same place.
+          for path in endpoints:
+              request = urllib.request.Request(
+                  f"https://huggingface.co{path}", headers=headers, method="GET"
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      body = response.read().decode()[:400]
+                      print(f"GET  {path} -> {response.status}: {' '.join(body.split())}")
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode()[:200]
+                  print(f"GET  {path} -> {exc.code}: {' '.join(detail.split())}")
+              except Exception as exc:
+                  print(f"GET  {path} -> {type(exc).__name__}: {exc}")
+
+          # A token that was handed to us rather than exchanged for one is a
+          # different matter: it may be allowed to manage publishers.
+          user_token = os.environ.get("HF_TOKEN")
+          if user_token:
+              print()
+              print("with a token that was handed to us:")
+              user_headers = {
+                  "Authorization": f"Bearer {user_token}",
+                  "Content-Type": "application/json",
+              }
+              path = f"/api/datasets/{repo}/settings/trusted-publishers"
+              request = urllib.request.Request(
+                  f"https://huggingface.co{path}",
+                  data=json.dumps(payload).encode(),
+                  headers=user_headers,
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      body = response.read().decode()[:300]
+                      print(f"POST {path} -> {response.status}")
+                      print(f"    {body}")
+                      created = json.loads(body)
+                      identifier = created.get("id") or created.get("publisherId")
+                      if identifier:
+                          urllib.request.urlopen(
+                              urllib.request.Request(
+                                  f"https://huggingface.co{path}/{identifier}",
+                                  headers=user_headers, method="DELETE",
+                              ),
+                              timeout=30,
+                          )
+                          print(f"    (removed {identifier} again)")
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode()[:200]
+                  print(f"POST {path} -> {exc.code}: {' '.join(detail.split())}")
+              except Exception as exc:
+                  print(f"POST {path} -> {type(exc).__name__}: {exc}")
+          else:
+              print()
+              print("no token that was handed to us, so that path was not tried")
           PY
 
       - name: What the Hub says back
