@@ -6,7 +6,7 @@
 //! files have to be the split ones, because each is an independent document
 //! and can be read on its own.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -238,6 +238,68 @@ mod tests {
 /// Wikimedia is not enough to make any progress worth the name. Each file is
 /// checked against the length the server promised, and a file that arrives
 /// short is fetched again.
+/// Fetch one file of a dump.
+pub fn fetch_one(file: &DumpFile, target: &Path) -> Result<()> {
+    let mut last = String::new();
+    for attempt in 1..=5 {
+        match try_fetch(file, target) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last = error.to_string();
+                eprintln!("{}: {last}", file.name);
+                std::thread::sleep(std::time::Duration::from_secs(10 * attempt));
+            }
+        }
+    }
+    bail!("{last}")
+}
+
+/// Fetch one file, once.
+fn try_fetch(file: &DumpFile, target: &Path) -> Result<()> {
+    use std::io::Write;
+
+    let response = agent()
+        .get(&file.url)
+        .call()
+        .map_err(|error| anyhow::anyhow!("{}", describe(error)))?;
+
+    let mut body = response.into_body();
+    let exact = body.content_length();
+    let mut reader = body.as_reader();
+    let mut file_on_disk = std::fs::File::create(target)
+        .with_context(|| format!("creating {}", target.display()))?;
+    let written = std::io::copy(&mut reader, &mut file_on_disk)?;
+    file_on_disk.flush()?;
+
+    if let Some(exact) = exact {
+        if exact == written {
+            return Ok(());
+        }
+        bail!("got {written} of {exact} bytes");
+    }
+    if file.size == 0 || (written as f64 - file.size as f64).abs() <= file.size as f64 * 0.01 {
+        return Ok(());
+    }
+    bail!("got {written} bytes, expected about {}", file.size)
+}
+
+/// The HTTP client the downloads use.
+fn agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_per_read(Some(std::time::Duration::from_secs(180)))
+        .timeout_connect(Some(std::time::Duration::from_secs(30)))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+/// What the server said, in words.
+fn describe(error: ureq::Error) -> String {
+    match &error {
+        ureq::Error::StatusCode(code) => format!("the server said {code}"),
+        other => other.to_string(),
+    }
+}
+
 pub fn fetch(dump: &Dump, out: &Path, parallel: usize) -> Result<()> {
     std::fs::create_dir_all(out)?;
     let pool = rayon::ThreadPoolBuilder::new()
@@ -269,113 +331,40 @@ pub fn fetch(dump: &Dump, out: &Path, parallel: usize) -> Result<()> {
     Ok(())
 }
 
-/// An agent that waits for a slow file rather than giving up on it.
+
+/// Where a file of pages comes from.
+#[derive(Debug, Clone)]
+pub enum Source {
+    /// A file that is already on this machine.
+    Local(PathBuf),
+    /// A file of a dump, to be fetched when it is needed.
+    Remote(DumpFile),
+}
+
+/// Run the upload command on a file that has just been written.
 ///
-/// The default read timeout is thirty seconds, which a six-hundred-megabyte
-/// file over a busy link can outlast.
-fn agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .timeout_per_read(Some(std::time::Duration::from_secs(180)))
-        .timeout_connect(Some(std::time::Duration::from_secs(30)))
-        .build();
-    ureq::Agent::new_with_config(config)
-}
-
-/// Why a file did not arrive.
-#[derive(Debug)]
-enum Failure {
-    /// The server asked us to slow down.
-    RateLimited,
-    /// The file arrived, but short.
-    Short { written: u64, expected: u64 },
-    /// Anything else.
-    Other(String),
-}
-
-impl std::fmt::Display for Failure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Failure::RateLimited => write!(f, "the server asked us to slow down"),
-            Failure::Short { written, expected } => {
-                write!(f, "got {written} of {expected} bytes")
-            }
-            Failure::Other(message) => write!(f, "{message}"),
-        }
+/// The command is run through a shell with two arguments: the file's path here,
+/// and the path it should have in the repository. So
+/// `--upload-cmd "hf upload wkpd-dev/wkp-zh --repo-type=dataset"` uploads one
+/// file per call.
+///
+/// **One file per call means one commit per file.** That is the price of
+/// streaming: the file is uploaded and deleted before the next one is made,
+/// so the disk only ever holds one of them.
+pub fn upload(command: &Option<String>, local: &Path, in_repo: &str) -> Result<()> {
+    let Some(command) = command else {
+        return Ok(());
+    };
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&format!("{command} \"$1\" \"$2\""))
+        .arg("wkpd-upload")
+        .arg(local)
+        .arg(in_repo)
+        .status()
+        .with_context(|| format!("running {command}"))?;
+    if !status.success() {
+        bail!("{command} failed: {status}");
     }
-}
-
-/// Fetch one file, retrying a few times.
-fn fetch_one(file: &DumpFile, target: &Path) -> Result<()> {
-    use std::io::Write;
-
-    let mut last = Failure::Other("not tried".to_string());
-    for attempt in 1..=8 {
-        match try_fetch(file, target) {
-            Ok(_) => return Ok(()),
-            Err(Failure::RateLimited) => {
-                last = Failure::RateLimited;
-                eprintln!("{}: rate limited, backing off", file.name);
-                // Wikimedia's limit is per address and lasts a while, so this
-                // waits longer than the other failures do.
-                std::thread::sleep(std::time::Duration::from_secs(60 * attempt));
-            }
-            Err(failure) => {
-                last = failure;
-                eprintln!("{}: {last}", file.name);
-                std::thread::sleep(std::time::Duration::from_secs(10 * attempt));
-            }
-        }
-    }
-    Err(anyhow::anyhow!("{last}"))
-}
-
-/// One attempt at a file.
-fn try_fetch(file: &DumpFile, target: &Path) -> Result<String, Failure> {
-    use std::io::Write;
-
-    let response = agent().get(&file.url).call().map_err(|error| {
-        if let ureq::Error::StatusCode(429) = error {
-            Failure::RateLimited
-        } else {
-            Failure::Other(describe(error))
-        }
-    })?;
-
-    let mut body = response.into_body();
-    // The server says exactly how long the file is; the size in the listing is
-    // rounded, so it is only a fallback.
-    let exact = body.content_length();
-    let mut reader = body.as_reader();
-    let mut file_on_disk = std::fs::File::create(target)
-        .map_err(|error| Failure::Other(error.to_string()))?;
-    let written = std::io::copy(&mut reader, &mut file_on_disk)
-        .map_err(|error| Failure::Other(error.to_string()))?;
-    file_on_disk
-        .flush()
-        .map_err(|error| Failure::Other(error.to_string()))?;
-
-    if let Some(exact) = exact {
-        if exact == written {
-            return Ok(format!("{written} bytes"));
-        }
-        return Err(Failure::Short {
-            written,
-            expected: exact,
-        });
-    }
-    if file.size == 0 || (written as f64 - file.size as f64).abs() <= file.size as f64 * 0.01 {
-        return Ok(format!("{written} bytes"));
-    }
-    Err(Failure::Short {
-        written,
-        expected: file.size,
-    })
-}
-
-/// What the server said, in words.
-fn describe(error: ureq::Error) -> String {
-    match &error {
-        ureq::Error::StatusCode(code) => format!("the server said {code}"),
-        other => other.to_string(),
-    }
+    Ok(())
 }

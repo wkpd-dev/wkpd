@@ -777,10 +777,11 @@ fn license_for(lang: &str) -> (&'static str, &'static str) {
 /// written, and the text is never held anywhere but in the shard being
 /// written.
 pub fn convert(
-    inputs: &[PathBuf],
+    sources: &[crate::dump::Source],
     out: &Path,
     options: &WriteOptions,
     verify: bool,
+    upload: &Option<String>,
 ) -> Result<BuildReport> {
     let data_dir = out.join("data");
     let index_dir = out.join("index");
@@ -803,9 +804,27 @@ pub fn convert(
     let mut shard_max = i32::MIN;
     let temporary = data_dir.join("shard-in-progress.parquet");
 
-    for path in inputs {
-        let mut parser = crate::parse::page_parser(path, verify)?;
-        while let Some(page) = parser.next_page()? {
+    // The files are read one at a time. A file that comes from the network is
+    // fetched now, read, and deleted before the next one is fetched — so the
+    // disk holds one of them, not all of them.
+    let work = out.join("work");
+    std::fs::create_dir_all(&work)?;
+
+    for source in sources {
+        let (path, fetched) = match source {
+            crate::dump::Source::Local(path) => (path.clone(), false),
+            crate::dump::Source::Remote(file) => {
+                let path = work.join(&file.name);
+                eprintln!("fetching {}", file.name);
+                crate::dump::fetch_one(file, &path)?;
+                (path, true)
+            }
+        };
+        let mut parser = crate::parse::page_parser(&path, verify)
+            .with_context(|| format!("opening {}", path.display()))?;
+        while let Some(page) = parser.next_page()
+            .with_context(|| format!("reading {}", path.display()))?
+        {
             if shard_rows >= options.shard_pages {
                 // The pages of this shard that have not been written yet go
                 // out with it.
@@ -827,6 +846,7 @@ pub fn convert(
                     shard_number,
                     &edges,
                     &properties,
+                    upload,
                 )?;
                 shard_number += 1;
                 shard_rows = 0;
@@ -836,7 +856,8 @@ pub fn convert(
             }
 
             if writer.is_none() {
-                let file = File::create(&temporary)?;
+                let file = File::create(&temporary)
+                    .with_context(|| format!("creating {}", temporary.display()))?;
                 writer = Some(ArrowWriter::try_new(
                     BufWriter::with_capacity(1 << 20, file),
                     page_schema(),
@@ -864,7 +885,11 @@ pub fn convert(
                 writer.as_mut().expect("the writer is there").write(&record)?;
             }
         }
+        if fetched {
+            let _ = std::fs::remove_file(&path);
+        }
     }
+    let _ = std::fs::remove_dir(&work);
     if !builder.is_empty() {
         let record = builder.finish();
         if let Some(w) = writer.as_mut() {
@@ -886,6 +911,7 @@ pub fn convert(
             shard_number,
             &edges,
             &properties,
+            upload,
         )?;
     }
     let _ = &temporary;
@@ -918,6 +944,11 @@ pub fn convert(
         serde_json::to_vec_pretty(&manifest)?,
     )?;
 
+    crate::dump::upload(upload, &index_path, "index/index.parquet")
+        .context("uploading the index")?;
+    crate::dump::upload(upload, &out.join("manifest.json"), "manifest.json")
+        .context("uploading the manifest")?;
+
     Ok(report)
 }
 
@@ -937,6 +968,7 @@ fn close_shard(
     _index_shard: u32,
     edges: &[(i32, String)],
     properties: &WriterProperties,
+    upload: &Option<String>,
 ) -> Result<()> {
     let Some(w) = writer.take() else {
         return Ok(());
@@ -947,7 +979,22 @@ fn close_shard(
     std::fs::rename(temporary, &path)?;
     // The edges of this shard, in a file of the same name.
     write_links(edges, links_dir, &name, properties)?;
+
+    // And straight out to the Hub, so that the disk does not have to hold
+    // what has already been published.
     let bytes = std::fs::metadata(&path)?.len();
+
+    crate::dump::upload(upload, &path, &format!("data/{name}"))
+        .with_context(|| format!("uploading the shard {}", name))?;
+    crate::dump::upload(upload, &links_dir.join(&name), &format!("links/{name}"))
+        .with_context(|| format!("uploading the edges of {}", name))?;
+    // Published, so the local copy is of no use: this is the disk that the
+    // streaming is about. The index and the manifest stay — they are small,
+    // and the card is written from the manifest.
+    if upload.is_some() {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(links_dir.join(&name));
+    }
     shards.push(ShardEntry {
         file: format!("data/{name}"),
         page_id_min: min_id,

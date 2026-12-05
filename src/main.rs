@@ -80,9 +80,18 @@ enum Command {
 
     /// Convert a dump into shards, in one pass and without a cache.
     Convert {
-        /// The dump split files to read.
-        #[arg(required = true)]
+        /// The dump split files to read. Not needed when `--dump` is given.
+        #[arg(required = false)]
         input: Vec<PathBuf>,
+        /// The dump to read, as `wkpd find` printed it. Its files are fetched
+        /// one at a time, and deleted once they have been read.
+        #[arg(long)]
+        dump: Option<PathBuf>,
+        /// A command to upload each finished file with. It is run through a
+        /// shell with two arguments: the file's path here, and the path it
+        /// should have in the repository.
+        #[arg(long)]
+        upload_cmd: Option<String>,
         /// Where to put the shards.
         #[arg(long, short)]
         out: PathBuf,
@@ -253,6 +262,8 @@ fn main() -> Result<()> {
         }
         Command::Convert {
             input,
+            dump,
+            upload_cmd,
             out,
             shard_pages,
             row_group_rows,
@@ -273,7 +284,15 @@ fn main() -> Result<()> {
                 dump_date,
                 ..Default::default()
             };
-            let report = build::convert(&input, &out, &options, verify)?;
+            let sources: Vec<dump::Source> = match &dump {
+                Some(path) => {
+                    let text = std::fs::read_to_string(path)?;
+                    let found: dump::Dump = serde_json::from_str(&text)?;
+                    found.files.iter().cloned().map(dump::Source::Remote).collect()
+                }
+                None => input.iter().cloned().map(dump::Source::Local).collect(),
+            };
+            let report = build::convert(&sources, &out, &options, verify, &upload_cmd)?;
             eprintln!(
                 "{} shards, {} pages, {:.1} MB of Parquet",
                 report.shards,
