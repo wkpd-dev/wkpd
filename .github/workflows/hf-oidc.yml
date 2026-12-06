@@ -375,6 +375,7 @@ jobs:
           set -euo pipefail
           python3 -m pip install --quiet duckdb
           python3 - <<'PY'
+          import json
           import os
           import duckdb
           from huggingface_hub import HfApi
@@ -390,6 +391,21 @@ jobs:
               shards = [f for f in files if f.startswith("data/")]
               links = [f for f in files if f.startswith("links/")]
               print(f"{name}: {len(files)} files ({len(shards)} shards, {len(links)} of edges)")
+              # The manifest knows the byte sizes — ask it, don't guess.
+              try:
+                  manifest = api.hf_hub_download(
+                      repo_id=name, filename="manifest.json", repo_type="dataset"
+                  )
+                  with open(manifest) as handle:
+                      data = json.load(handle)
+                  pages_bytes = sum(shard["bytes"] for shard in data["shards"])
+                  links_bytes = sum(edge["bytes"] for edge in data.get("links", []))
+                  total = pages_bytes + links_bytes + data["index"]["bytes"]
+                  print(f"  {data['pages']:,} pages · {len(data['shards'])} shards "
+                        f"· {len(data.get('links', []))} of edges")
+                  print(f"  pages {pages_bytes/1e9:.2f} GB · edges {links_bytes/1e9:.2f} GB "
+                        f"· index {data['index']['bytes']/1e6:.1f} MB "
+                        f"· total {total/1e9:.2f} GB")
               if not shards:
                   continue
               base = f"hf://datasets/{name}"
