@@ -366,6 +366,8 @@ jobs:
           PY
 
       - name: What the Hub made of what we published
+        env:
+          HF_OWNER: ${{ vars.HF_OWNER || 'wkpd-dev' }}
         # The other half of the question: not "will the Hub take our token"
         # but "can a program read what we published". This is what a consumer
         # does — read the configs, find a page by its title, and read it.
