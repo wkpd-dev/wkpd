@@ -366,8 +366,6 @@ jobs:
           PY
 
       - name: What the Hub made of what we published
-        env:
-          HF_OWNER: ${{ vars.HF_OWNER || 'wkpd-dev' }}
         # The other half of the question: not "will the Hub take our token"
         # but "can a program read what we published". This is what a consumer
         # does — read the configs, find a page by its title, and read it.
@@ -389,40 +387,41 @@ jobs:
               name = repo.id
               files = api.list_repo_files(name, repo_type="dataset")
               shards = [f for f in files if f.startswith("data/")]
-              links = [f for f in files if f.startswith("links/")]
-              print(f"{name}: {len(files)} files ({len(shards)} shards, {len(links)} of edges)")
-              # The manifest knows the byte sizes — ask it, don't guess.
+              edges = [f for f in files if f.startswith("links/")]
+              print(f"{name}: {len(files)} files ({len(shards)} shards, {len(edges)} of edges)")
+
               try:
-                  manifest = api.hf_hub_download(
+                  path = api.hf_hub_download(
                       repo_id=name, filename="manifest.json", repo_type="dataset"
                   )
-                  with open(manifest) as handle:
-                      data = json.load(handle)
-                  pages_bytes = sum(shard["bytes"] for shard in data["shards"])
-                  links_bytes = sum(edge["bytes"] for edge in data.get("links") or [])
-                  total = pages_bytes + links_bytes + data["index"]["bytes"]
-                  print(f"  {data['pages']:,} pages · {len(data['shards'])} shards "
-                        f"· {len(data.get('links') or [])} of edges")
-                  print(f"  pages {pages_bytes/1e9:.2f} GB · edges {links_bytes/1e9:.2f} GB "
-                        f"· index {data['index']['bytes']/1e6:.1f} MB "
-                        f"· total {total/1e9:.2f} GB")
+                  with open(path) as handle:
+                      manifest = json.load(handle)
+                  pages_bytes = sum(s["bytes"] for s in manifest["shards"])
+                  edges_bytes = sum(e["bytes"] for e in (manifest.get("links") or []))
+                  index_bytes = manifest["index"]["bytes"]
+                  total = pages_bytes + edges_bytes + index_bytes
+                  print(f"  {manifest['pages']:,} pages")
+                  print(f"  pages {pages_bytes/1e9:.2f} GB")
+                  print(f"  edges {edges_bytes/1e9:.2f} GB")
+                  print(f"  index {index_bytes/1e6:.1f} MB")
+                  print(f"  total {total/1e9:.2f} GB")
+              except Exception as exc:
+                  print(f"  (no manifest: {exc})")
+
               if not shards:
                   continue
               base = f"hf://datasets/{name}"
-              print(f"  a page by its title:")
               rows = con.execute(
                   f"SELECT page_id, title FROM read_parquet('{base}/index/index.parquet') "
                   f"WHERE title = 'Anarchism'"
               ).fetchall()
-              print(f"    {rows}")
+              print(f"  a page by its title: {rows}")
               if rows:
-                  page_id = rows[0][0]
                   text = con.execute(
-                      f"SELECT left(text, 120) FROM read_parquet('{base}/data/*.parquet') "
-                      f"WHERE page_id = {page_id}"
+                      f"SELECT left(text, 100) FROM read_parquet('{base}/data/*.parquet') "
+                      f"WHERE page_id = {rows[0][0]}"
                   ).fetchone()
-                  print(f"  and its text:")
-                  print(f"    {text}")
+                  print(f"  and its text: {text}")
               print()
 
       - name: What the Hub says back
