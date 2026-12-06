@@ -399,10 +399,10 @@ jobs:
                   with open(manifest) as handle:
                       data = json.load(handle)
                   pages_bytes = sum(shard["bytes"] for shard in data["shards"])
-                  links_bytes = sum(edge["bytes"] for edge in data.get("links", []))
+                  links_bytes = sum(edge["bytes"] for edge in data.get("links") or [])
                   total = pages_bytes + links_bytes + data["index"]["bytes"]
                   print(f"  {data['pages']:,} pages · {len(data['shards'])} shards "
-                        f"· {len(data.get('links', []))} of edges")
+                        f"· {len(data.get('links') or [])} of edges")
                   print(f"  pages {pages_bytes/1e9:.2f} GB · edges {links_bytes/1e9:.2f} GB "
                         f"· index {data['index']['bytes']/1e6:.1f} MB "
                         f"· total {total/1e9:.2f} GB")
