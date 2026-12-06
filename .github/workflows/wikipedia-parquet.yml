@@ -181,6 +181,7 @@ jobs:
           manifest = json.loads(Path("out/manifest.json").read_text())
 
           keep = {shard["file"] for shard in manifest["shards"]}
+          keep |= {edge["file"] for edge in manifest["links"]}
           keep.add(manifest["index"]["file"])
           keep.add("manifest.json")
           keep.add("README.md")

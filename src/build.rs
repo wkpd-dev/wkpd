@@ -86,6 +86,8 @@ pub struct Manifest {
     format_version: u32,
     pages: u64,
     shards: Vec<ShardEntry>,
+    /// The edges, one file per shard, with the same names.
+    pub links: Vec<ShardEntry>,
     index: IndexEntry,
     license: String,
     source: String,
@@ -136,6 +138,7 @@ pub fn build(cache: &Path, out: &Path, options: &WriteOptions) -> Result<BuildRe
     let properties = writer_properties(options)?;
     let mut report = BuildReport::default();
     let mut shard_entries: Vec<ShardEntry> = Vec::new();
+    let mut link_entries: Vec<ShardEntry> = Vec::new();
     let mut index_rows: Vec<IndexRow> = Vec::new();
     let mut shard: Vec<RecordBatch> = Vec::new();
     let mut shard_rows = 0usize;
@@ -159,7 +162,7 @@ pub fn build(cache: &Path, out: &Path, options: &WriteOptions) -> Result<BuildRe
                 .expect("page_id is an int32");
 
             if shard_rows + batch.num_rows() > options.shard_pages && shard_rows > 0 {
-                let entry = write_shard(
+                let (entry, edges) = write_shard(
                     &mut shard,
                     &data_dir,
                     &links_dir,
@@ -172,6 +175,7 @@ pub fn build(cache: &Path, out: &Path, options: &WriteOptions) -> Result<BuildRe
                 )?;
                 report.bytes += entry.bytes;
                 shard_entries.push(entry);
+                link_entries.push(edges);
                 shard_number += 1;
                 shard.clear();
                 shard_rows = 0;
@@ -191,7 +195,7 @@ pub fn build(cache: &Path, out: &Path, options: &WriteOptions) -> Result<BuildRe
     }
 
     if shard_rows > 0 {
-        let entry = write_shard(
+        let (entry, edges) = write_shard(
             &mut shard,
             &data_dir,
             &links_dir,
@@ -204,6 +208,7 @@ pub fn build(cache: &Path, out: &Path, options: &WriteOptions) -> Result<BuildRe
         )?;
         report.bytes += entry.bytes;
         shard_entries.push(entry);
+        link_entries.push(edges);
     }
     report.shards = shard_entries.len();
 
@@ -222,6 +227,7 @@ pub fn build(cache: &Path, out: &Path, options: &WriteOptions) -> Result<BuildRe
         format_version: 1,
         pages: report.pages,
         shards: shard_entries,
+        links: link_entries,
         index: IndexEntry {
             file: "index/index.parquet".to_string(),
             rows: report.index_rows,
@@ -344,7 +350,7 @@ fn write_shard(
     rows: usize,
     properties: &WriterProperties,
     index_rows: &mut Vec<IndexRow>,
-) -> Result<ShardEntry> {
+) -> Result<(ShardEntry, ShardEntry)> {
     let name = format!("page_id_range={min_id:010}-{max_id:010}.parquet");
     let path = data_dir.join(&name);
     let file = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
@@ -362,16 +368,25 @@ fn write_shard(
     writer.close()?;
 
     // The edges of this shard, in a file of the same name.
-    write_links(&edges, links_dir, &name, properties)?;
+    let edges_bytes = write_links(&edges, links_dir, &name, properties)?;
 
     let bytes = std::fs::metadata(&path)?.len();
-    Ok(ShardEntry {
-        file: format!("data/{name}"),
-        page_id_min: min_id,
-        page_id_max: max_id,
-        rows: rows as u64,
-        bytes,
-    })
+    Ok((
+        ShardEntry {
+            file: format!("data/{name}"),
+            page_id_min: min_id,
+            page_id_max: max_id,
+            rows: rows as u64,
+            bytes,
+        },
+        ShardEntry {
+            file: format!("links/{name}"),
+            page_id_min: min_id,
+            page_id_max: max_id,
+            rows: edges.len() as u64,
+            bytes: edges_bytes,
+        },
+    ))
 }
 
 fn write_index(
@@ -793,6 +808,7 @@ pub fn convert(
     let properties = writer_properties(options)?;
     let mut report = BuildReport::default();
     let mut shards: Vec<ShardEntry> = Vec::new();
+    let mut link_entries: Vec<ShardEntry> = Vec::new();
     let mut index_rows: Vec<IndexRow> = Vec::new();
 
     let mut shard_number = 0u32;
@@ -842,6 +858,7 @@ pub fn convert(
                     shard_max,
                     shard_rows,
                     &mut shards,
+                    &mut link_entries,
                     &mut index_rows,
                     shard_number,
                     &edges,
@@ -907,6 +924,7 @@ pub fn convert(
             shard_max,
             shard_rows,
             &mut shards,
+            &mut link_entries,
             &mut index_rows,
             shard_number,
             &edges,
@@ -930,6 +948,7 @@ pub fn convert(
         format_version: 1,
         pages: report.pages,
         shards,
+        links: link_entries,
         index: IndexEntry {
             file: "index/index.parquet".to_string(),
             rows: report.index_rows,
@@ -964,6 +983,7 @@ fn close_shard(
     max_id: i32,
     rows: usize,
     shards: &mut Vec<ShardEntry>,
+    links: &mut Vec<ShardEntry>,
     index_rows: &mut Vec<IndexRow>,
     _index_shard: u32,
     edges: &[(i32, String)],
@@ -971,22 +991,23 @@ fn close_shard(
     upload: &Option<String>,
 ) -> Result<()> {
     let Some(w) = writer.take() else {
-        return Ok(());
+        return Err(anyhow::anyhow!("the shard was never opened"));
     };
     w.close()?;
     let name = format!("page_id_range={min_id:010}-{max_id:010}.parquet");
     let path = data_dir.join(&name);
     std::fs::rename(temporary, &path)?;
     // The edges of this shard, in a file of the same name.
-    write_links(edges, links_dir, &name, properties)?;
+    let edges_bytes = write_links(edges, links_dir, &name, properties)?;
 
     // And straight out to the Hub, so that the disk does not have to hold
     // what has already been published.
     let bytes = std::fs::metadata(&path)?.len();
+    let edges_path = links_dir.join(&name);
 
     crate::dump::upload(upload, &path, &format!("data/{name}"))
         .with_context(|| format!("uploading the shard {}", name))?;
-    crate::dump::upload(upload, &links_dir.join(&name), &format!("links/{name}"))
+    crate::dump::upload(upload, &edges_path, &format!("links/{name}"))
         .with_context(|| format!("uploading the edges of {}", name))?;
     // Published, so the local copy is of no use: this is the disk that the
     // streaming is about. The index and the manifest stay — they are small,
@@ -1001,6 +1022,15 @@ fn close_shard(
         page_id_max: max_id,
         rows: rows as u64,
         bytes,
+    });
+    // The edges are in the manifest too — otherwise the cleanup that keeps
+    // only what this build produced would delete them.
+    links.push(ShardEntry {
+        file: format!("links/{name}"),
+        page_id_min: min_id,
+        page_id_max: max_id,
+        rows: edges.len() as u64,
+        bytes: edges_bytes,
     });
     let _ = number;
     Ok(())
