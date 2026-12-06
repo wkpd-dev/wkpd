@@ -57,10 +57,14 @@ ISSUER = "https://token.actions.githubusercontent.com"
 #     "repository": {"kind": "eq", "value": "wkpd-dev/wkpd"}
 #
 # Sending the bare string is what the Hub answers with "Invalid input".
+#
+# Only the repository claim. The Hub compares a claim against the id token's
+# claim of the same name, and the token says `ref` and `job_workflow_ref`
+# rather than `branch` and `workflow` — so a publisher that names "main" does
+# not match a token that says "refs/heads/main". The publisher that works has
+# only the repository claim, and so does this one.
 CLAIMS = {
     "repository": {"kind": "eq", "value": "wkpd-dev/wkpd"},
-    "branch": {"kind": "eq", "value": "main"},
-    "workflow": {"kind": "eq", "value": "wikipedia-parquet.yml"},
 }
 
 ENDPOINT = "https://huggingface.co"
@@ -196,11 +200,19 @@ def main():
         status, info = call(token, "GET", path)
         existing = info if status == 200 and isinstance(info, list) else []
 
-        if existing:
-            print(f"  {len(existing)} publisher(s) already there")
-            for one in existing:
-                print(f"    {one.get('id')}: {one.get('claims') or one.get('subject')}")
+        # A publisher is only useful if it matches the token, and one that
+        # names claims the token does not carry does not. So the ones that are
+        # there are replaced rather than trusted.
+        matching = [one for one in existing if one.get("claims") == CLAIMS]
+        if matching:
+            print(f"  the publisher is there: {matching[0].get('claims')}")
             continue
+        for one in existing:
+            print(f"  removing a publisher that does not match: {one.get('claims')}")
+            identifier = one.get("id") or one.get("publisherId") or one.get("_id")
+            if identifier is None:
+                continue
+            call(token, "DELETE", f"{path}/{identifier}")
 
         payload = {"issuerUrl": ISSUER, "claims": CLAIMS}
         if options.dry_run:
