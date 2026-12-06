@@ -369,6 +369,8 @@ jobs:
         # The other half of the question: not "will the Hub take our token"
         # but "can a program read what we published". This is what a consumer
         # does — read the configs, find a page by its title, and read it.
+        env:
+          HF_OWNER: ${{ vars.HF_OWNER || 'wkpd-dev' }}
         run: |
           set -euo pipefail
           python3 -m pip install --quiet duckdb
