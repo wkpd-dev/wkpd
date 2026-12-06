@@ -365,6 +365,48 @@ jobs:
               print(f"add a publisher -> {type(exc).__name__}: {exc}")
           PY
 
+      - name: What the Hub made of what we published
+        # The other half of the question: not "will the Hub take our token"
+        # but "can a program read what we published". This is what a consumer
+        # does — read the configs, find a page by its title, and read it.
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet duckdb
+          python3 - <<'PY'
+          import os
+          import duckdb
+          from huggingface_hub import HfApi
+
+          owner = os.environ["HF_OWNER"]
+          api = HfApi()
+          con = duckdb.connect()
+          con.execute("INSTALL httpfs; LOAD httpfs;")
+
+          for repo in api.list_datasets(author=owner):
+              name = repo.id
+              files = api.list_repo_files(name, repo_type="dataset")
+              shards = [f for f in files if f.startswith("data/")]
+              links = [f for f in files if f.startswith("links/")]
+              print(f"{name}: {len(files)} files ({len(shards)} shards, {len(links)} of edges)")
+              if not shards:
+                  continue
+              base = f"hf://datasets/{name}"
+              print(f"  a page by its title:")
+              rows = con.execute(
+                  f"SELECT page_id, title FROM read_parquet('{base}/index/index.parquet') "
+                  f"WHERE title = 'Anarchism'"
+              ).fetchall()
+              print(f"    {rows}")
+              if rows:
+                  page_id = rows[0][0]
+                  text = con.execute(
+                      f"SELECT left(text, 120) FROM read_parquet('{base}/data/*.parquet') "
+                      f"WHERE page_id = {page_id}"
+                  ).fetchone()
+                  print(f"  and its text:")
+                  print(f"    {text}")
+              print()
+
       - name: What the Hub says back
         env:
           HF_OWNER: ${{ inputs.owner }}
